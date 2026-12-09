@@ -1,0 +1,17 @@
+[package]
+name = "folio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line access to the local Folio planner"
+
+[[bin]]
+name = "folio"
+path = "src/main.rs"
+
+[dependencies]
+folio-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,959 @@
+//! The one API over the planner database. Every write validates its input, runs in a single
+//! IMMEDIATE transaction, and appends a row to the `changes` log in that same transaction.
+
+use std::path::Path;
+
+use chrono::{Duration, NaiveDate};
+use chrono_tz::Tz;
+use rusqlite::types::ToSql;
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
+
+use crate::db;
+use crate::error::{validation, FolioError, Result};
+use crate::import::{self, ImportOutcome, ImportPlan};
+use crate::model::*;
+use crate::time;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    Gui,
+    Cli,
+}
+
+impl Actor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Actor::Gui => "gui",
+            Actor::Cli => "cli",
+        }
+    }
+}
+
+pub struct Store {
+    pub conn: Connection,
+    actor: Actor,
+}
+
+const ITEM_COLS: &str = "i.id, i.semester_id, i.kind, i.source, i.item_type, i.title, i.course_id, c.name, c.code, c.color,
+    i.course_label, i.course_override, i.all_day, i.due_date, i.due_time, i.due_at, i.ends_at, i.location, i.notes,
+    i.status, i.completed_at, i.missing_since, i.created_at, i.updated_at";
+
+const WORK_KINDS: &[&str] = &["assignment", "task"];
+
+fn row_to_item(r: &Row, now: &str) -> rusqlite::Result<Item> {
+    let course_id: Option<String> = r.get(6)?;
+    let course = match course_id {
+        Some(id) => Some(CourseRef { id, name: r.get(7)?, code: r.get(8)?, color: r.get(9)? }),
+        None => None,
+    };
+    let kind: String = r.get(2)?;
+    let status: String = r.get(19)?;
+    let due_at: String = r.get(15)?;
+    let item_type: Option<String> = r.get(4)?;
+    let missing: Option<String> = r.get(21)?;
+    Ok(Item {
+        id: r.get(0)?,
+        semester_id: r.get(1)?,
+        overdue: kind != "event" && status == "open" && due_at.as_str() < now,
+        type_unclear: item_type.is_none() && kind != "event",
+        kind,
+        source: r.get(3)?,
+        item_type,
+        title: r.get(5)?,
+        course,
+        course_label: r.get(10)?,
+        course_override: r.get::<_, i64>(11)? != 0,
+        all_day: r.get::<_, i64>(12)? != 0,
+        due_date: r.get(13)?,
+        due_time: r.get(14)?,
+        due_at,
+        ends_at: r.get(16)?,
+        location: r.get(17)?,
+        notes: r.get(18)?,
+        status,
+        completed_at: r.get(20)?,
+        not_in_latest_import: missing.is_some(),
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
+    })
+}
+
+/// Columns a change-log snapshot captures and an undo restores.
+const SNAP_COLS: &[&str] = &[
+    "status", "completed_at", "title", "due_date", "due_time", "all_day", "due_at", "course_id", "course_override",
+    "notes", "item_type", "type_override", "deleted_at",
+];
+
+fn snapshot(tx: &Connection, id: &str) -> Result<Value> {
+    let sql = format!("SELECT {} FROM items WHERE id = ?1", SNAP_COLS.join(", "));
+    let v = tx.query_row(&sql, [id], |r| {
+        let mut m = serde_json::Map::new();
+        for (i, col) in SNAP_COLS.iter().enumerate() {
+            let val: rusqlite::types::Value = r.get(i)?;
+            let j = match val {
+                rusqlite::types::Value::Null => Value::Null,
+                rusqlite::types::Value::Integer(n) => json!(n),
+                rusqlite::types::Value::Real(f) => json!(f),
+                rusqlite::types::Value::Text(s) => json!(s),
+                rusqlite::types::Value::Blob(_) => Value::Null,
+            };
+            m.insert(col.to_string(), j);
+        }
+        Ok(Value::Object(m))
+    });
+    match v {
+        Ok(v) => Ok(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(FolioError::NotFound(format!("no item with id {id:?}"))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn restore(tx: &Connection, id: &str, snap: &Value, now: &str) -> Result<()> {
+    let sets: Vec<String> = SNAP_COLS.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 2)).collect();
+    let sql = format!("UPDATE items SET {}, updated_at = ?{} WHERE id = ?1", sets.join(", "), SNAP_COLS.len() + 2);
+    let mut vals: Vec<Box<dyn ToSql>> = vec![Box::new(id.to_string())];
+    for c in SNAP_COLS {
+        let v = snap.get(*c).cloned().unwrap_or(Value::Null);
+        let b: Box<dyn ToSql> = match v {
+            Value::Null => Box::new(Option::<String>::None),
+            Value::Number(n) => Box::new(n.as_i64().unwrap_or(0)),
+            Value::String(s) => Box::new(s),
+            other => Box::new(other.to_string()),
+        };
+        vals.push(b);
+    }
+    vals.push(Box::new(now.to_string()));
+    let refs: Vec<&dyn ToSql> = vals.iter().map(|b| b.as_ref()).collect();
+    tx.execute(&sql, refs.as_slice())?;
+    Ok(())
+}
+
+fn clean_text(s: &str, max: usize, what: &str) -> Result<String> {
+    let t: String = s.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+    let t = t.trim().to_string();
+    if t.chars().count() > max {
+        return validation(format!("{what} is too long (max {max} characters)"));
+    }
+    Ok(t)
+}
+
+fn clean_title(s: &str) -> Result<String> {
+    let t = clean_text(&s.replace('\n', " "), 200, "title")?;
+    if t.is_empty() {
+        return validation("title can't be empty");
+    }
+    Ok(t)
+}
+
+fn clean_notes(s: &str) -> Result<Option<String>> {
+    let t = clean_text(s, 4000, "notes")?;
+    Ok(if t.is_empty() { None } else { Some(t) })
+}
+
+impl Store {
+    pub fn open_default(actor: Actor) -> Result<Store> {
+        Ok(Store { conn: db::open_default()?, actor })
+    }
+
+    pub fn open(path: &Path, actor: Actor) -> Result<Store> {
+        Ok(Store { conn: db::open(path)?, actor })
+    }
+
+    pub fn in_memory(actor: Actor) -> Result<Store> {
+        Ok(Store { conn: db::open_in_memory()?, actor })
+    }
+
+    pub fn actor(&self) -> Actor {
+        self.actor
+    }
+
+    /// An in-memory copy of the current database. Writes against it run the exact same
+    /// validation and logic but never touch disk — used for `--dry-run`.
+    pub fn dry_run_copy(&self) -> Result<Store> {
+        let mut mem = Connection::open_in_memory()?;
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut mem)?;
+            backup.run_to_completion(256, std::time::Duration::from_millis(0), None)?;
+        }
+        mem.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(Store { conn: mem, actor: self.actor })
+    }
+
+    pub fn tz(&self) -> Tz {
+        time::planner_tz()
+    }
+
+    fn now_s(&self) -> String {
+        time::fmt_ts(time::now())
+    }
+
+    fn today(&self) -> NaiveDate {
+        time::local_date(self.tz(), time::now())
+    }
+
+    /// Increments whenever another connection commits. The GUI polls this to pick up CLI writes.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    fn begin(&mut self) -> Result<Transaction<'_>> {
+        Ok(self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    fn log(tx: &Connection, actor: Actor, action: &str, item_id: Option<&str>, semester_id: Option<&str>, summary: &str, before: Option<&Value>, after: Option<&Value>) -> Result<i64> {
+        tx.execute(
+            "INSERT INTO changes (at, actor, action, item_id, semester_id, summary, before_json, after_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                time::fmt_ts(time::now()),
+                actor.as_str(),
+                action,
+                item_id,
+                semester_id,
+                summary,
+                before.map(|v| v.to_string()),
+                after.map(|v| v.to_string())
+            ],
+        )?;
+        Ok(tx.last_insert_rowid())
+    }
+
+    // ───────────────────────── settings ─────────────────────────
+
+    fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        Ok(Settings {
+            theme: self.setting("theme")?.unwrap_or_else(|| "system".into()),
+            display_name: self.setting("display_name")?.unwrap_or_default(),
+            timezone: self.setting("timezone")?.unwrap_or_else(|| time::DEFAULT_TZ.into()),
+            active_semester: self.active_semester()?,
+            data_dir: db::data_dir().display().to_string(),
+            db_path: db::db_path().display().to_string(),
+        })
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<Settings> {
+        let value = value.trim().to_string();
+        match key {
+            "theme" if ["system", "dark", "light"].contains(&value.as_str()) => {}
+            "theme" => return validation("theme must be system, dark or light"),
+            "display_name" => {
+                if value.chars().count() > 40 || value.chars().any(|c| c.is_control()) {
+                    return validation("display name must be at most 40 characters");
+                }
+            }
+            "active_semester" => {
+                self.semester(&value)?;
+            }
+            _ => return validation(format!("unknown setting {key:?}")),
+        }
+        let actor = self.actor;
+        let tx = self.begin()?;
+        let before: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+        if before.as_deref() != Some(value.as_str()) {
+            tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+            // Switching the viewed semester is navigation, not planner data; don't log it.
+            if key != "active_semester" {
+                Self::log(&tx, actor, "setting.update", None, None, &format!("Set {key} to {value}"), Some(&json!({ key: before })), Some(&json!({ key: value })))?;
+            }
+        }
+        tx.commit()?;
+        self.settings()
+    }
+
+    // ───────────────────────── semesters ─────────────────────────
+
+    pub fn active_semester(&self) -> Result<String> {
+        let active = self.setting("active_semester")?;
+        if let Some(a) = active {
+            let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id = ?1)", [&a], |r| r.get(0))?;
+            if exists {
+                return Ok(a);
+            }
+        }
+        Ok(self.conn.query_row("SELECT id FROM semesters ORDER BY position LIMIT 1", [], |r| r.get(0))?)
+    }
+
+    pub fn semesters(&self) -> Result<Vec<Semester>> {
+        let active = self.active_semester()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.starts_on, s.ends_on, s.position,
+                    (SELECT COUNT(*) FROM items i WHERE i.semester_id = s.id AND i.deleted_at IS NULL)
+               FROM semesters s ORDER BY s.position",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            Ok(Semester { active: id == active, id, name: r.get(1)?, starts_on: r.get(2)?, ends_on: r.get(3)?, position: r.get(4)?, item_count: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn semester(&self, id: &str) -> Result<Semester> {
+        self.semesters()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| FolioError::NotFound(format!("no semester {id:?} (see `folio semesters`)")))
+    }
+
+    /// `None` → the active semester. Accepts a slug (`spring-2027`) or a name (`Spring 2027`).
+    pub fn resolve_semester(&self, s: Option<&str>) -> Result<String> {
+        let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.active_semester();
+        };
+        let all = self.semesters()?;
+        if let Some(m) = all.iter().find(|x| x.id == s || x.name.eq_ignore_ascii_case(s) || x.id == crate::ids::slugify(s)) {
+            return Ok(m.id.clone());
+        }
+        Err(FolioError::NotFound(format!(
+            "no semester {s:?}; known: {}",
+            all.iter().map(|x| x.id.as_str()).collect::<Vec<_>>().join(", ")
+        )))
+    }
+
+    fn validate_term_dates(starts: Option<&str>, ends: Option<&str>) -> Result<(Option<String>, Option<String>)> {
+        let s = starts.filter(|x| !x.trim().is_empty()).map(time::parse_date).transpose()?;
+        let e = ends.filter(|x| !x.trim().is_empty()).map(time::parse_date).transpose()?;
+        if let (Some(a), Some(b)) = (s, e) {
+            if b < a {
+                return validation("term end date is before its start date");
+            }
+        }
+        Ok((s.map(|d| d.to_string()), e.map(|d| d.to_string())))
+    }
+
+    pub fn create_semester(&mut self, name: &str, starts: Option<&str>, ends: Option<&str>) -> Result<Semester> {
+        let name = clean_title(name).map_err(|_| FolioError::Validation("term name can't be empty or longer than 200 characters".into()))?;
+        let id = crate::ids::slugify(&name);
+        if id.is_empty() {
+            return validation("term name needs at least one letter or digit");
+        }
+        let (s, e) = Self::validate_term_dates(starts, ends)?;
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id = ?1)", [&id], |r| r.get(0))?;
+        if exists {
+            return Err(FolioError::Conflict(format!("a term with id {id:?} already exists")));
+        }
+        let pos: i64 = tx.query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM semesters", [], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO semesters (id, name, starts_on, ends_on, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, s, e, pos, now],
+        )?;
+        Self::log(&tx, actor, "semester.create", None, Some(&id), &format!("Added term {name}"), None, Some(&json!({"id": id, "name": name})))?;
+        tx.commit()?;
+        self.semester(&id)
+    }
+
+    /// Rename or re-date a term. The slug id never changes, so CLI scripts keep working.
+    pub fn update_semester(&mut self, id: &str, name: Option<&str>, starts: Option<&str>, ends: Option<&str>) -> Result<Semester> {
+        let cur = self.semester(id)?;
+        let new_name = match name {
+            Some(n) => clean_title(n).map_err(|_| FolioError::Validation("term name can't be empty".into()))?,
+            None => cur.name.clone(),
+        };
+        let (s, e) = Self::validate_term_dates(
+            starts.or(cur.starts_on.as_deref()),
+            ends.or(cur.ends_on.as_deref()),
+        )?;
+        let actor = self.actor;
+        let tx = self.begin()?;
+        tx.execute("UPDATE semesters SET name = ?2, starts_on = ?3, ends_on = ?4 WHERE id = ?1", params![id, new_name, s, e])?;
+        Self::log(
+            &tx,
+            actor,
+            "semester.update",
+            None,
+            Some(id),
+            &if new_name != cur.name { format!("Renamed term {} to {}", cur.name, new_name) } else { format!("Updated term {}", cur.name) },
+            Some(&json!({"name": cur.name, "starts_on": cur.starts_on, "ends_on": cur.ends_on})),
+            Some(&json!({"name": new_name, "starts_on": s, "ends_on": e})),
+        )?;
+        tx.commit()?;
+        self.semester(id)
+    }
+
+    // ───────────────────────── courses ─────────────────────────
+
+    pub fn courses(&self, semester: Option<&str>) -> Result<Vec<Course>> {
+        let sem = self.resolve_semester(semester)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.semester_id, c.name, c.code, c.color,
+                    (SELECT COUNT(*) FROM items i WHERE i.course_id = c.id AND i.deleted_at IS NULL AND i.kind != 'event' AND i.status = 'open'),
+                    (SELECT COUNT(*) FROM items i WHERE i.course_id = c.id AND i.deleted_at IS NULL AND i.kind != 'event' AND i.status = 'done'),
+                    (SELECT COUNT(*) FROM items i WHERE i.course_id = c.id AND i.deleted_at IS NULL AND i.kind = 'event')
+               FROM courses c WHERE c.semester_id = ?1 ORDER BY COALESCE(c.code, c.name)",
+        )?;
+        let mut out: Vec<Course> = stmt
+            .query_map([&sem], |r| {
+                Ok(Course {
+                    id: r.get(0)?,
+                    semester_id: r.get(1)?,
+                    name: r.get(2)?,
+                    code: r.get(3)?,
+                    color: r.get(4)?,
+                    labels: Vec::new(),
+                    open_count: r.get(5)?,
+                    done_count: r.get(6)?,
+                    event_count: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut lstmt = self.conn.prepare("SELECT label FROM course_labels WHERE course_id = ?1 ORDER BY label")?;
+        for c in &mut out {
+            c.labels = lstmt.query_map([&c.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(out)
+    }
+
+    fn course_semester(conn: &Connection, id: &str) -> Result<String> {
+        conn.query_row("SELECT semester_id FROM courses WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| FolioError::NotFound(format!("no course with id {id:?}")))
+    }
+
+    /// Create a course by hand (e.g. for personal tasks in a course with no Canvas items yet).
+    pub fn create_course(&mut self, semester: Option<&str>, name: &str, code: Option<&str>) -> Result<Course> {
+        let sem = self.resolve_semester(semester)?;
+        let name = clean_title(name)?;
+        let code = code.map(|c| clean_text(c, 24, "code")).transpose()?.filter(|c| !c.is_empty());
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let id = import::unique_id(&tx, 'c', "courses")?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM courses WHERE semester_id = ?1", [&sem], |r| r.get(0))?;
+        let color = COURSE_COLORS[(n as usize) % COURSE_COLORS.len()];
+        tx.execute(
+            "INSERT INTO courses (id, semester_id, name, code, color, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, sem, name, code, color, now],
+        )?;
+        Self::log(&tx, actor, "course.create", None, Some(&sem), &format!("Added course {name}"), None, Some(&json!({"id": id, "name": name, "code": code})))?;
+        tx.commit()?;
+        self.courses(Some(&sem))?.into_iter().find(|c| c.id == id).ok_or_else(|| FolioError::Other("course vanished".into()))
+    }
+
+    pub fn update_course(&mut self, id: &str, patch: CoursePatch) -> Result<Course> {
+        let sem = Self::course_semester(&self.conn, id)?;
+        let name = patch.name.as_deref().map(clean_title).transpose()?;
+        let code = patch.code.as_deref().map(|c| clean_text(c, 24, "code")).transpose()?;
+        if let Some(col) = &patch.color {
+            if !COURSE_COLORS.contains(&col.as_str()) {
+                return validation(format!("color must be one of {}", COURSE_COLORS.join(", ")));
+            }
+        }
+        let actor = self.actor;
+        let tx = self.begin()?;
+        let before: (String, Option<String>, String) = tx.query_row("SELECT name, code, color FROM courses WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let after = (
+            name.unwrap_or(before.0.clone()),
+            match code {
+                Some(c) if c.is_empty() => None,
+                Some(c) => Some(c),
+                None => before.1.clone(),
+            },
+            patch.color.unwrap_or(before.2.clone()),
+        );
+        tx.execute("UPDATE courses SET name = ?2, code = ?3, color = ?4 WHERE id = ?1", params![id, after.0, after.1, after.2])?;
+        Self::log(
+            &tx,
+            actor,
+            "course.update",
+            None,
+            Some(&sem),
+            &format!("Updated course {}", after.0),
+            Some(&json!({"id": id, "name": before.0, "code": before.1, "color": before.2})),
+            Some(&json!({"id": id, "name": after.0, "code": after.1, "color": after.2})),
+        )?;
+        tx.commit()?;
+        self.courses(Some(&sem))?.into_iter().find(|c| c.id == id).ok_or_else(|| FolioError::NotFound(id.into()))
+    }
+
+    /// Fold one course into another: its labels and items move, then it is removed.
+    pub fn merge_course(&mut self, from: &str, into: &str) -> Result<Course> {
+        if from == into {
+            return validation("can't merge a course into itself");
+        }
+        let s1 = Self::course_semester(&self.conn, from)?;
+        let s2 = Self::course_semester(&self.conn, into)?;
+        if s1 != s2 {
+            return validation("courses belong to different terms");
+        }
+        let actor = self.actor;
+        let tx = self.begin()?;
+        let names: (String, String) = (
+            tx.query_row("SELECT name FROM courses WHERE id = ?1", [from], |r| r.get(0))?,
+            tx.query_row("SELECT name FROM courses WHERE id = ?1", [into], |r| r.get(0))?,
+        );
+        let moved = tx.execute("UPDATE items SET course_id = ?2 WHERE course_id = ?1", params![from, into])?;
+        tx.execute("UPDATE course_labels SET course_id = ?2 WHERE course_id = ?1", params![from, into])?;
+        tx.execute("DELETE FROM courses WHERE id = ?1", [from])?;
+        Self::log(&tx, actor, "course.merge", None, Some(&s1), &format!("Merged course {} into {} ({moved} items)", names.0, names.1), Some(&json!({"from": from})), Some(&json!({"into": into})))?;
+        tx.commit()?;
+        self.courses(Some(&s1))?.into_iter().find(|c| c.id == into).ok_or_else(|| FolioError::NotFound(into.into()))
+    }
+
+    // ───────────────────────── items ─────────────────────────
+
+    pub fn item(&self, id: &str) -> Result<Item> {
+        let now = self.now_s();
+        let sql = format!("SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id WHERE i.id = ?1 AND i.deleted_at IS NULL");
+        self.conn
+            .query_row(&sql, [id.trim()], |r| row_to_item(r, &now))
+            .optional()?
+            .ok_or_else(|| FolioError::NotFound(format!("no item with id {:?}", id.trim())))
+    }
+
+    pub fn items(&self, f: &ItemFilter) -> Result<Vec<Item>> {
+        let now = self.now_s();
+        let mut sql = format!("SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id WHERE i.deleted_at IS NULL");
+        let mut vals: Vec<Box<dyn ToSql>> = Vec::new();
+        let mut push = |sql: &mut String, clause: &str, v: Box<dyn ToSql>| {
+            vals.push(v);
+            sql.push_str(&clause.replace("?", &format!("?{}", vals.len())));
+        };
+        if f.semester.as_deref() != Some("all") {
+            let sem = self.resolve_semester(f.semester.as_deref())?;
+            push(&mut sql, " AND i.semester_id = ?", Box::new(sem));
+        }
+        let kinds: Vec<String> = if f.kinds.is_empty() { WORK_KINDS.iter().map(|s| s.to_string()).collect() } else { f.kinds.clone() };
+        for k in &kinds {
+            if !["assignment", "task", "event"].contains(&k.as_str()) {
+                return validation(format!("unknown kind {k:?} (use assignment, task or event)"));
+            }
+        }
+        sql.push_str(&format!(" AND i.kind IN ({})", kinds.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",")));
+        match f.status.as_deref() {
+            None | Some("") | Some("all") => {}
+            Some(s @ ("open" | "done")) => push(&mut sql, " AND i.status = ?", Box::new(s.to_string())),
+            Some(s) => return validation(format!("unknown status {s:?} (use open, done or all)")),
+        }
+        match f.course_id.as_deref() {
+            None | Some("") => {}
+            Some("none") => sql.push_str(" AND i.course_id IS NULL"),
+            Some(c) => push(&mut sql, " AND i.course_id = ?", Box::new(c.to_string())),
+        }
+        if let Some(q) = f.search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let pat = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            vals.push(Box::new(pat));
+            let n = vals.len();
+            vals.push(Box::new(q.to_string()));
+            let m = vals.len();
+            sql.push_str(&format!(
+                " AND (i.title LIKE ?{n} ESCAPE '\\' OR c.name LIKE ?{n} ESCAPE '\\' OR c.code LIKE ?{n} ESCAPE '\\' OR i.course_label LIKE ?{n} ESCAPE '\\' OR i.id = ?{m})"
+            ));
+        }
+        if let Some(d) = f.due_from.as_deref() {
+            let d = time::parse_date(d)?.to_string();
+            vals.push(Box::new(d));
+            sql.push_str(&format!(" AND i.due_date >= ?{}", vals.len()));
+        }
+        if let Some(d) = f.due_to.as_deref() {
+            let d = time::parse_date(d)?.to_string();
+            vals.push(Box::new(d));
+            sql.push_str(&format!(" AND i.due_date <= ?{}", vals.len()));
+        }
+        if f.overdue {
+            vals.push(Box::new(now.clone()));
+            sql.push_str(&format!(" AND i.status = 'open' AND i.kind != 'event' AND i.due_at < ?{}", vals.len()));
+        }
+        if f.unclear_only {
+            sql.push_str(" AND i.item_type IS NULL AND i.kind != 'event'");
+        }
+        sql.push_str(" ORDER BY i.due_at, i.title");
+        if let Some(l) = f.limit {
+            sql.push_str(&format!(" LIMIT {}", l.clamp(1, 10_000)));
+        }
+        let refs: Vec<&dyn ToSql> = vals.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(refs.as_slice(), |r| row_to_item(r, &now))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn set_status(&mut self, id: &str, done: bool) -> Result<WriteResult<Item>> {
+        let item = self.item(id)?;
+        if item.kind == "event" {
+            return validation("calendar events can't be completed; only assignments and tasks have a status");
+        }
+        let target = if done { "done" } else { "open" };
+        if item.status == target {
+            return Ok(WriteResult { changed: false, change_id: None, item });
+        }
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let before = snapshot(&tx, &item.id)?;
+        tx.execute(
+            "UPDATE items SET status = ?2, completed_at = ?3, updated_at = ?4 WHERE id = ?1",
+            params![item.id, target, if done { Some(now.clone()) } else { None }, now],
+        )?;
+        let after = snapshot(&tx, &item.id)?;
+        let summary = if done { format!("Marked done: {}", item.title) } else { format!("Reopened: {}", item.title) };
+        let cid = Self::log(&tx, actor, if done { "complete" } else { "reopen" }, Some(&item.id), Some(&item.semester_id), &summary, Some(&before), Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&item.id)? })
+    }
+
+    /// Mark done locally. This is a planner status, not a Canvas submission.
+    pub fn complete(&mut self, id: &str) -> Result<WriteResult<Item>> {
+        self.set_status(id, true)
+    }
+
+    pub fn reopen(&mut self, id: &str) -> Result<WriteResult<Item>> {
+        self.set_status(id, false)
+    }
+
+    fn due_fields(&self, date: &str, time_s: Option<&str>) -> Result<(String, Option<String>, bool, String)> {
+        let d = time::parse_date(date)?;
+        if !(2000..=2100).contains(&chrono::Datelike::year(&d)) {
+            return validation("due date must be between 2000 and 2100");
+        }
+        match time_s.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => {
+                let t = time::parse_time(t)?;
+                let (at, _) = time::local_to_utc(self.tz(), d.and_time(t));
+                Ok((d.to_string(), Some(t.format("%H:%M").to_string()), false, time::fmt_ts(at)))
+            }
+            None => Ok((d.to_string(), None, true, time::fmt_ts(time::end_of_local_day(self.tz(), d)))),
+        }
+    }
+
+    fn check_course(conn: &Connection, course_id: &str, semester: &str) -> Result<()> {
+        let s = Self::course_semester(conn, course_id)?;
+        if s != semester {
+            return validation(format!("course {course_id} belongs to a different term"));
+        }
+        Ok(())
+    }
+
+    /// Resolve a course reference given by a person: id, code ("BIO 210") or exact name.
+    pub fn resolve_course(&self, semester: &str, r: &str) -> Result<String> {
+        let r = r.trim();
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM courses WHERE semester_id = ?1 AND (id = ?2 OR lower(code) = lower(?2) OR lower(name) = lower(?2)
+                    OR id IN (SELECT course_id FROM course_labels WHERE semester_id = ?1 AND lower(label) = lower(?2))) LIMIT 1",
+                params![semester, r],
+                |row| row.get(0),
+            )
+            .optional()?;
+        found.ok_or_else(|| FolioError::NotFound(format!("no course {r:?} in {semester} (see `folio courses --semester {semester}`)")))
+    }
+
+    pub fn create_task(&mut self, t: NewTask) -> Result<WriteResult<Item>> {
+        let sem = self.resolve_semester(t.semester.as_deref())?;
+        let title = clean_title(&t.title)?;
+        let (due_date, due_time, all_day, due_at) = self.due_fields(&t.due_date, t.due_time.as_deref())?;
+        let notes = t.notes.as_deref().map(clean_notes).transpose()?.flatten();
+        let course_id = t.course_id.filter(|c| !c.trim().is_empty());
+        if let Some(c) = &course_id {
+            Self::check_course(&self.conn, c, &sem)?;
+        }
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let id = import::unique_id(&tx, 't', "items")?;
+        tx.execute(
+            "INSERT INTO items (id, semester_id, kind, source, title, course_id, course_override, item_type, type_override, all_day,
+                                due_date, due_time, due_at, notes, status, created_at, updated_at)
+             VALUES (?1, ?2, 'task', 'local', ?3, ?4, 1, 'task', 1, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?10)",
+            params![id, sem, title, course_id, all_day as i64, due_date, due_time, due_at, notes, now],
+        )?;
+        let after = snapshot(&tx, &id)?;
+        let cid = Self::log(&tx, actor, "task.create", Some(&id), Some(&sem), &format!("Added task: {title}"), None, Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&id)? })
+    }
+
+    pub fn update_item(&mut self, id: &str, p: ItemPatch) -> Result<WriteResult<Item>> {
+        let item = self.item(id)?;
+        let is_task = item.kind == "task";
+        if !is_task && (p.title.is_some() || p.due_date.is_some() || p.due_time.is_some() || p.notes.is_some()) {
+            return validation("imported items keep the title, date and notes from Canvas; you can change their course or type");
+        }
+        let mut sets: Vec<(&str, Box<dyn ToSql>)> = Vec::new();
+        if let Some(t) = &p.title {
+            sets.push(("title", Box::new(clean_title(t)?)));
+        }
+        if p.due_date.is_some() || p.due_time.is_some() {
+            let date = p.due_date.clone().unwrap_or(item.due_date.clone());
+            let time_s = match &p.due_time {
+                Some(t) => Some(t.clone()),
+                None => item.due_time.clone(),
+            };
+            let (d, t, all_day, at) = self.due_fields(&date, time_s.as_deref())?;
+            sets.push(("due_date", Box::new(d)));
+            sets.push(("due_time", Box::new(t)));
+            sets.push(("all_day", Box::new(all_day as i64)));
+            sets.push(("due_at", Box::new(at)));
+        }
+        if let Some(n) = &p.notes {
+            sets.push(("notes", Box::new(clean_notes(n)?)));
+        }
+        if let Some(c) = &p.course_id {
+            let c = c.trim();
+            if c.is_empty() {
+                sets.push(("course_id", Box::new(Option::<String>::None)));
+            } else {
+                Self::check_course(&self.conn, c, &item.semester_id)?;
+                sets.push(("course_id", Box::new(c.to_string())));
+            }
+            sets.push(("course_override", Box::new(1i64)));
+        }
+        if let Some(t) = &p.item_type {
+            let t = t.trim();
+            if t.is_empty() {
+                sets.push(("item_type", Box::new(Option::<String>::None)));
+                sets.push(("type_override", Box::new(0i64)));
+            } else if ITEM_TYPES.contains(&t) && t != "event" && t != "task" || (is_task && t == "task") {
+                sets.push(("item_type", Box::new(t.to_string())));
+                sets.push(("type_override", Box::new(1i64)));
+            } else {
+                return validation(format!("unknown type {t:?}"));
+            }
+        }
+        if sets.is_empty() {
+            return Ok(WriteResult { changed: false, change_id: None, item });
+        }
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let before = snapshot(&tx, &item.id)?;
+        let assigns: Vec<String> = sets.iter().enumerate().map(|(i, (c, _))| format!("{c} = ?{}", i + 2)).collect();
+        let sql = format!("UPDATE items SET {}, updated_at = ?{} WHERE id = ?1", assigns.join(", "), sets.len() + 2);
+        let mut vals: Vec<&dyn ToSql> = vec![&item.id];
+        for (_, v) in &sets {
+            vals.push(v.as_ref());
+        }
+        vals.push(&now);
+        tx.execute(&sql, vals.as_slice())?;
+        let after = snapshot(&tx, &item.id)?;
+        if after == before {
+            drop(tx);
+            return Ok(WriteResult { changed: false, change_id: None, item });
+        }
+        let action = if is_task { "task.update" } else { "item.update" };
+        let cid = Self::log(&tx, actor, action, Some(&item.id), Some(&item.semester_id), &format!("Edited: {}", item.title), Some(&before), Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&item.id)? })
+    }
+
+    /// Delete a personal task (soft delete; undoable). Imported items can't be deleted.
+    pub fn delete_task(&mut self, id: &str) -> Result<WriteResult<Value>> {
+        let item = self.item(id)?;
+        if item.kind != "task" {
+            return validation("only personal tasks can be deleted; imported items stay in sync with Canvas");
+        }
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let before = snapshot(&tx, &item.id)?;
+        tx.execute("UPDATE items SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", params![item.id, now])?;
+        let after = snapshot(&tx, &item.id)?;
+        let cid = Self::log(&tx, actor, "task.delete", Some(&item.id), Some(&item.semester_id), &format!("Deleted task: {}", item.title), Some(&before), Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: json!({"id": item.id, "deleted": true}) })
+    }
+
+    /// Revert one logged change. Supported: complete, reopen, task.create/update/delete,
+    /// item.update. Refuses if the item changed again since (no silent overwrites).
+    pub fn undo(&mut self, change_id: i64) -> Result<WriteResult<Value>> {
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, String)> = tx
+            .query_row(
+                "SELECT action, item_id, semester_id, before_json, after_json, undone_by, summary FROM changes WHERE id = ?1",
+                [change_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((action, item_id, sem, before, after, undone_by, summary)) = row else {
+            return Err(FolioError::NotFound(format!("no change #{change_id}")));
+        };
+        if let Some(u) = undone_by {
+            return Err(FolioError::Conflict(format!("change #{change_id} was already undone by #{u}")));
+        }
+        if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update") {
+            return validation(format!("{action} changes can't be undone"));
+        }
+        let item_id = item_id.ok_or_else(|| FolioError::Other("change has no item".into()))?;
+        let current = snapshot(&tx, &item_id)?;
+        let after_v: Value = serde_json::from_str(after.as_deref().unwrap_or("null")).unwrap_or(Value::Null);
+        if current != after_v {
+            return Err(FolioError::Conflict(format!("item {item_id} changed after #{change_id}; undo would overwrite newer edits")));
+        }
+        match action.as_str() {
+            "task.create" => {
+                tx.execute("UPDATE items SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", params![item_id, now])?;
+            }
+            _ => {
+                let before_v: Value = serde_json::from_str(before.as_deref().unwrap_or("null")).unwrap_or(Value::Null);
+                restore(&tx, &item_id, &before_v, &now)?;
+            }
+        }
+        let new_after = snapshot(&tx, &item_id)?;
+        let cid = Self::log(&tx, actor, "undo", Some(&item_id), sem.as_deref(), &format!("Undid #{change_id} ({summary})"), Some(&current), Some(&new_after))?;
+        tx.execute("UPDATE changes SET undone_by = ?2 WHERE id = ?1", params![change_id, cid])?;
+        tx.commit()?;
+        let item = self.item(&item_id).map(|i| serde_json::to_value(i).unwrap()).unwrap_or(json!({"id": item_id, "deleted": true}));
+        Ok(WriteResult { changed: true, change_id: Some(cid), item })
+    }
+
+    fn map_change(r: &Row) -> rusqlite::Result<Change> {
+        let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let action: String = r.get(3)?;
+        let undone_by: Option<i64> = r.get(9)?;
+        Ok(Change {
+            id: r.get(0)?,
+            at: r.get(1)?,
+            actor: r.get(2)?,
+            undoable: undone_by.is_none() && matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update"),
+            action,
+            item_id: r.get(4)?,
+            semester_id: r.get(5)?,
+            summary: r.get(6)?,
+            before: parse(r.get(7)?),
+            after: parse(r.get(8)?),
+            undone_by,
+        })
+    }
+
+    /// Changes strictly after `since` (oldest first).
+    pub fn changes_since(&self, since: &str, limit: i64) -> Result<Vec<Change>> {
+        let since = time::fmt_ts(time::parse_since(since, self.tz())?);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, at, actor, action, item_id, semester_id, summary, before_json, after_json, undone_by
+               FROM changes WHERE at > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since, limit.clamp(1, 10_000)], Self::map_change)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn recent_changes(&self, limit: i64) -> Result<Vec<Change>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, at, actor, action, item_id, semester_id, summary, before_json, after_json, undone_by
+               FROM changes ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit.clamp(1, 1000)], Self::map_change)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ───────────────────────── views ─────────────────────────
+
+    pub fn last_import(&self, semester: &str) -> Result<Option<ImportRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, semester_id, filename, at, added, updated, unchanged, missing, skipped, warnings
+                   FROM imports WHERE semester_id = ?1 ORDER BY id DESC LIMIT 1",
+                [semester],
+                |r| {
+                    Ok(ImportRecord {
+                        id: r.get(0)?,
+                        semester_id: r.get(1)?,
+                        filename: r.get(2)?,
+                        at: r.get(3)?,
+                        added: r.get(4)?,
+                        updated: r.get(5)?,
+                        unchanged: r.get(6)?,
+                        missing: r.get(7)?,
+                        skipped: r.get(8)?,
+                        warnings: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn overview(&self, semester: Option<&str>) -> Result<Overview> {
+        let sem = self.resolve_semester(semester)?;
+        let now_dt = time::now();
+        let now = time::fmt_ts(now_dt);
+        let today = self.today();
+        let horizon = today + Duration::days(6);
+        let base = ItemFilter { semester: Some(sem.clone()), ..Default::default() };
+
+        let overdue = self.items(&ItemFilter { overdue: true, ..base.clone() })?;
+        let window = self.items(&ItemFilter { due_from: Some(today.to_string()), due_to: Some(horizon.to_string()), ..base.clone() })?;
+        let mut next_days: Vec<DayGroup> = Vec::new();
+        for it in window.into_iter().filter(|i| !i.overdue) {
+            match next_days.last_mut() {
+                Some(g) if g.date == it.due_date => g.items.push(it),
+                _ => next_days.push(DayGroup { date: it.due_date.clone(), items: vec![it] }),
+            }
+        }
+        let due_next_7_open = next_days.iter().flat_map(|g| &g.items).filter(|i| i.status == "open").count() as i64;
+        let done_next_7 = next_days.iter().flat_map(|g| &g.items).filter(|i| i.status == "done").count() as i64;
+
+        let next_deadline = {
+            let sql = format!(
+                "SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id
+                  WHERE i.semester_id = ?1 AND i.deleted_at IS NULL AND i.kind IN ('assignment','task') AND i.status = 'open' AND i.due_at >= ?2
+                  ORDER BY i.due_at, i.title LIMIT 1"
+            );
+            self.conn.query_row(&sql, params![sem, now], |r| row_to_item(r, &now)).optional()?
+        };
+        let count = |sql: &str| -> Result<i64> { Ok(self.conn.query_row(sql, [&sem], |r| r.get(0))?) };
+        Ok(Overview {
+            now: now.clone(),
+            today: today.to_string(),
+            timezone: time::DEFAULT_TZ.into(),
+            semester: self.semester(&sem)?,
+            overdue,
+            next_days,
+            next_deadline,
+            open_count: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND kind IN ('assignment','task') AND status = 'open'")?,
+            due_next_7_open,
+            done_next_7,
+            not_in_latest_import: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND missing_since IS NOT NULL")?,
+            unclear_count: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND kind = 'assignment' AND (item_type IS NULL OR course_id IS NULL)")?,
+            has_imports: count("SELECT COUNT(*) FROM imports WHERE semester_id = ?1")? > 0,
+            has_items: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL")? > 0,
+            last_import: self.last_import(&sem)?,
+        })
+    }
+
+    /// Mon–Sun week containing `anchor` (default today), including calendar events.
+    pub fn week(&self, semester: Option<&str>, anchor: Option<&str>) -> Result<Week> {
+        let sem = self.resolve_semester(semester)?;
+        let today = self.today();
+        let anchor = match anchor {
+            Some(a) => time::parse_date(a)?,
+            None => today,
+        };
+        let start = time::week_start(anchor);
+        let end = start + Duration::days(6);
+        let items = self.items(&ItemFilter {
+            semester: Some(sem),
+            kinds: vec!["assignment".into(), "task".into(), "event".into()],
+            due_from: Some(start.to_string()),
+            due_to: Some(end.to_string()),
+            ..Default::default()
+        })?;
+        let days = (0..7)
+            .map(|i| {
+                let d = (start + Duration::days(i)).to_string();
+                DayGroup { items: items.iter().filter(|it| it.due_date == d).cloned().collect(), date: d }
+            })
+            .collect();
+        Ok(Week { start: start.to_string(), end: end.to_string(), today: today.to_string(), days })
+    }
+
+    // ───────────────────────── import ─────────────────────────
+
+    pub fn import_preview(&self, semester: Option<&str>, filename: &str, text: &str) -> Result<ImportPlan> {
+        let sem = self.resolve_semester(semester)?;
+        import::plan(&self.conn, &sem, filename, text)
+    }
+
+    pub fn import_commit(&mut self, semester: Option<&str>, filename: &str, text: &str, fingerprint: Option<&str>) -> Result<ImportOutcome> {
+        let sem = self.resolve_semester(semester)?;
+        let actor = self.actor.as_str();
+        import::commit(&mut self.conn, &sem, filename, text, fingerprint, actor)
+    }
+}

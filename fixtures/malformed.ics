@@ -1,0 +1,43 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic Fixture//Folio Malformed//EN
+this line has no colon at all
+BEGIN:VEVENT
+SUMMARY:No UID here [BAD 101 Broken Inputs]
+DTSTART:20270201T055900Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-bad-date
+SUMMARY:Impossible date [BAD 101 Broken Inputs]
+DTSTART:20271345T250000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-no-start
+SUMMARY:Missing DTSTART [BAD 101 Broken Inputs]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-rrule
+SUMMARY:Weekly thing [BAD 101 Broken Inputs]
+DTSTART:20270201T150000Z
+RRULE:FREQ=WEEKLY;COUNT=10
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-mars
+SUMMARY:Unknown zone [BAD 101 Broken Inputs]
+DTSTART;TZID=Mars/Olympus_Mons:20270201T090000
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-ok
+SUMMARY:The one valid entry <script>alert(1)</script> [BAD 101 Broken Inputs]
+DTSTART:20270202T055900Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-ok
+SUMMARY:Duplicate UID [BAD 101 Broken Inputs]
+DTSTART:20270203T055900Z
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-unterminated
+SUMMARY:Truncated [BAD 101 Broken Inputs]
+DTSTART:20270204T055900Z
+END:VCALENDAR

@@ -1,0 +1,34 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic Fixture//Folio Edge Times//EN
+BEGIN:VEVENT
+UID:event-assignment-edge-allday
+DTSTART;VALUE=DATE:20270122
+SUMMARY:All-day stays on Jan 22 [EDGE 100 Time Zones]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-edge-utc-winter
+DTSTART:20270123T055900Z
+SUMMARY:UTC 05:59 is 11:59 PM Jan 22 CST [EDGE 100 Time Zones]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-edge-utc-summer
+DTSTART:20261016T045900Z
+SUMMARY:UTC 04:59 is 11:59 PM Oct 15 CDT [EDGE 100 Time Zones]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-edge-newyork
+DTSTART;TZID="America/New_York":20270122T090000
+SUMMARY:9 AM Eastern is 8 AM Central [EDGE 100 Time Zones]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-edge-floating
+DTSTART:20270122T170000
+SUMMARY:Floating 5 PM read as Central [EDGE 100 Time Zones]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-edge-dst-end
+DTSTART;TZID=America/Chicago:20261101T013000
+SUMMARY:Ambiguous 1:30 AM on DST end [EDGE 100 Time Zones]
+END:VEVENT
+END:VCALENDAR

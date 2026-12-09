@@ -1,0 +1,29 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Synthetic Fixture//Folio Test Calendar//EN
+X-WR-CALNAME:Synthetic Student Calendar — Spring (Folio fixture)
+BEGIN:VEVENT
+UID:event-assignment-9200001
+DTSTART:20270120T055900Z
+DTEND:20270120T055900Z
+SUMMARY:Syllabus Quiz [STAT 301 Applied Regression]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-9200002
+DTSTART;VALUE=DATE;VALUE=DATE:20270122
+SUMMARY:Reading 1: Kuzushiji Basics [JPN 210 Reading Classical Japanese]
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-9200003
+DTSTART:20270123T055900Z
+DTEND:20270123T055900Z
+SUMMARY:Homework 1 [STAT 301 Applied Regression]
+DESCRIPTION:Due the night of Jan 22 (Central). Upload R script and PDF.
+END:VEVENT
+BEGIN:VEVENT
+UID:event-assignment-9100002
+DTSTART:20270126T055900Z
+SUMMARY:Problem Set 10 [CS 220 Data Structures]
+DESCRIPTION:Same UID as a Fall fixture item to prove terms stay separate.
+END:VEVENT
+END:VCALENDAR
