@@ -3605,3 +3605,39 @@ select {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+.shopping-editor { padding:16px; display:grid; gap:10px; }
+.shopping-editor label { display:grid; gap:5px; }
+.preferences-dialog { width:min(760px,calc(100vw - 48px)); max-height:calc(100vh - 48px); padding:0; border:1px solid var(--rule); border-radius:12px; background:var(--group); color:var(--text); box-shadow:0 16px 60px #0005; overflow:auto; }
+.preferences-dialog::backdrop { background:#0005; }
+.preferences-dialog .content { padding:24px; }
+.preferences-dialog .setting-group { margin-top:20px; }
+.preferences-dialog .page-title { margin-bottom:16px; }
+.shopping-content { display:flex; flex-direction:column; gap:12px; }
+.shopping-content > * { width:100%; }
+.shopping-content > .page-title, .shopping-content > .muted { margin-block:0; }
+.shopping-content .shopping-totals { padding:14px; }
+.shopping-content .shopping-tabs { display:flex; justify-content:flex-start; }
+.shopping-add { display:flex; gap:8px; }
+.shopping-add input { flex:1; min-width:0; }
+.shopping-row { gap:10px; }
+.shopping-row-main { flex:1; min-width:0; overflow-wrap:anywhere; }
+
+/* Scoped preferences and shopping motion, using the existing timing palette. */
+@media (prefers-reduced-motion: no-preference) {
+  .preferences-dialog[open] { animation: preferences-in var(--t-med) var(--ease) both; }
+  .preferences-dialog[open]::backdrop { animation: preferences-backdrop-in var(--t-med) var(--ease) both; }
+  .preferences-dialog.preferences-closing { animation: preferences-out var(--t-fast) var(--ease) both; pointer-events:none; }
+  .preferences-dialog.preferences-closing::backdrop { animation: preferences-backdrop-out var(--t-fast) var(--ease) both; }
+  .shopping-list-in { animation: shopping-list-in var(--t-med) var(--ease) both; }
+}
+@keyframes preferences-in {
+  from { opacity:0; transform:translateY(5px) scale(.99); }
+}
+@keyframes preferences-out {
+  to { opacity:0; transform:translateY(4px) scale(.99); }
+}
+@keyframes preferences-backdrop-in { from { opacity:0; } }
+@keyframes preferences-backdrop-out { to { opacity:0; } }
+@keyframes shopping-list-in {
+  from { opacity:.6; transform:translateY(3px); }
+}

@@ -27,7 +27,7 @@ export function CalendarView() {
       .then((w) => {
         if (!live) return;
         setWeek(w);
-        setSelected((s) => (s ? w.days.flatMap((d) => d.items).find((i) => i.id === s.id) ?? s : null));
+        setSelected((s) => (s ? w.days.flatMap((d) => d.items).find((i) => i.id === s.id) ?? null : null));
       })
       .catch((e) => toast({ text: errorMessage(e), tone: "error" }));
     return () => {
@@ -125,6 +125,7 @@ export function CalendarView() {
                         {i.kind === "event" && endTime(i) ? `–${endTime(i)}` : ""}
                       </span>
                       <span className="cal-title">{i.title}</span>
+                      {i.kind === "event" && i.source === "local" && <span className="cal-course">Personal</span>}
                       {i.course && (
                         <span className="cal-course">
                           <span className={`dot dot-${i.course.color}`} aria-hidden="true" />

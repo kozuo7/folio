@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, errorMessage, type Change, type Semester } from "../api";
+import { useEffect, useState, useRef } from "react";
+import { api, errorMessage, type Change, type Semester, type DeletePreview } from "../api";
 import { Appbar } from "../components/Appbar";
 import { instantLocal } from "../lib/format";
 import { useApp } from "../state";
@@ -9,11 +9,33 @@ import { Segmented } from "./Assignments";
  * A preferences pane: one centred column of grouped forms. Each group is a rounded inset list
  * whose rows put the label and its explanation on the left and the control on the right.
  */
-export function SettingsView() {
+export function SettingsView({onClose}:{onClose:()=>void}) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  const closing=useRef(false);
+  const closeTimer=useRef<number>();
+  useEffect(()=>{
+    dialog.current?.showModal();
+    return ()=>window.clearTimeout(closeTimer.current);
+  },[]);
+  const finishClose=()=>{
+    window.clearTimeout(closeTimer.current);
+    dialog.current?.close();
+    onClose();
+  };
+  const close=()=>{
+    if(closing.current)return;
+    closing.current=true;
+    if(window.matchMedia("(prefers-reduced-motion: reduce)").matches){finishClose();return;}
+    dialog.current?.classList.add("preferences-closing");
+    // Keep native modality and focus containment until the short exit completes.
+    closeTimer.current=window.setTimeout(finishClose,180);
+  };
+
   const { boot, reloadBoot, toast, version, refresh } = useApp();
   const s = boot.settings;
   const [name, setName] = useState(s.display_name);
   const [changes, setChanges] = useState<Change[]>([]);
+  const [section,setSection]=useState("general");
   const [newTerm, setNewTerm] = useState("");
 
   useEffect(() => setName(s.display_name), [s.display_name]);
@@ -31,15 +53,16 @@ export function SettingsView() {
   };
 
   return (
-    <div className="page">
-      <Appbar label="Settings" context={<p className="stamp">Folio 0.1</p>} />
+    <dialog ref={dialog} className="preferences-dialog" role="dialog" aria-modal="true" aria-label="Settings" onCancel={e=>{e.preventDefault();close()}} onAnimationEnd={e=>{if(e.target===dialog.current&&e.animationName==="preferences-out")finishClose()}}>
+      <Appbar label="Settings" context={<p className="stamp">Folio 0.1</p>}><button className="btn small" onClick={close}>Done</button></Appbar>
       <div className="page-body">
         <section className="content settings">
           <header className="page-head">
             <h1 className="page-title">Settings</h1>
           </header>
 
-          <section className="setting-group" aria-labelledby="appearance-h">
+          <Segmented label="Preferences" value={section} onChange={setSection} options={[["general","General"],["terms","Semesters"],["advanced","Advanced"],["help","Help"]]}/>
+          {section==="general" && <><section className="setting-group" aria-labelledby="appearance-h">
             <h2 id="appearance-h" className="group-h">
               Appearance
             </h2>
@@ -70,7 +93,8 @@ export function SettingsView() {
             </div>
           </section>
 
-          <section className="setting-group" aria-labelledby="terms-h">
+          <button className="btn" onClick={()=>setSection("terms")}>Manage semesters…</button></>}
+          {section==="terms" && <section className="setting-group" aria-labelledby="terms-h">
             <h2 id="terms-h" className="group-h">
               Terms
             </h2>
@@ -111,7 +135,8 @@ export function SettingsView() {
             <p className="group-foot">Each term keeps its own imports, courses and tasks. Dates are optional; when set, an import warns about items outside them. A term's ID stays the same when you rename it, so CLI commands keep working.</p>
           </section>
 
-          <section className="setting-group" aria-labelledby="data-h">
+          }
+          {section==="advanced" && <><section className="setting-group" aria-labelledby="data-h">
             <h2 id="data-h" className="group-h">
               Data
             </h2>
@@ -149,7 +174,8 @@ export function SettingsView() {
             <p className="group-foot">Privacy: no accounts, no network, no analytics. Imported calendar text is stored as plain data and never run.</p>
           </section>
 
-          <section className="setting-group" aria-labelledby="keys-h">
+          </>}
+          {section==="help" && <section className="setting-group" aria-labelledby="keys-h">
             <h2 id="keys-h" className="group-h">
               Keyboard shortcuts
             </h2>
@@ -172,7 +198,7 @@ export function SettingsView() {
               </li>
               <li>
                 <span>Switch view</span>
-                <kbd>Ctrl 1–5</kbd>
+                <kbd>Ctrl 1–6</kbd>
               </li>
               <li>
                 <span>Mark the focused row done</span>
@@ -181,21 +207,8 @@ export function SettingsView() {
             </ul>
           </section>
 
-          <section className="setting-group" aria-labelledby="cli-h">
-            <h2 id="cli-h" className="group-h">
-              Command line
-            </h2>
-            <div className="form-group">
-              <pre className="cli-sample">{`folio assignments --due-this-week --json
-folio assignments --overdue --json
-folio complete <id>          folio reopen <id>
-folio task create --title "…" --due YYYY-MM-DD
-folio changes --since <timestamp> --json`}</pre>
-            </div>
-            <p className="group-foot">Read and update the planner from a terminal with the Folio CLI. Changes appear here within a second.</p>
-          </section>
-
-          <section className="setting-group" aria-labelledby="activity-h">
+          }
+          {section==="advanced" &&           <section className="setting-group" aria-labelledby="activity-h">
             <h2 id="activity-h" className="group-h">
               Recent changes
             </h2>
@@ -230,14 +243,16 @@ folio changes --since <timestamp> --json`}</pre>
               </ul>
             )}
           </section>
+        }
         </section>
       </div>
-    </div>
+    </dialog>
   );
 }
 
 function TermRow({ term, onSaved }: { term: Semester; onSaved: () => Promise<void> }) {
-  const { toast } = useApp();
+  const { toast, refresh } = useApp();
+  const [preview,setPreview]=useState<DeletePreview|null>(null);
   const [name, setName] = useState(term.name);
   const [starts, setStarts] = useState(term.starts_on ?? "");
   const [ends, setEnds] = useState(term.ends_on ?? "");
@@ -248,7 +263,7 @@ function TermRow({ term, onSaved }: { term: Semester; onSaved: () => Promise<voi
   }, [term]);
   const dirty = name !== term.name || starts !== (term.starts_on ?? "") || ends !== (term.ends_on ?? "");
   return (
-    <form
+    <div><form
       className="term-row"
       onSubmit={async (e) => {
         e.preventDefault();
@@ -271,5 +286,8 @@ function TermRow({ term, onSaved }: { term: Semester; onSaved: () => Promise<voi
         Save
       </button>
     </form>
+    <div className="setting"><span className="muted">{term.archived?"Archived":term.active?"Active":"Available"}</span><button className="btn small" onClick={async()=>{try{await api.archiveSemester(term.id,!term.archived);await onSaved();refresh()}catch(e){toast({text:errorMessage(e),tone:"error"})}}}>{term.archived?"Restore":"Archive"}</button><button className="btn small" onClick={async()=>{try{setPreview(await api.previewDelete(term.id))}catch(e){toast({text:errorMessage(e),tone:"error"})}}}>Delete…</button></div>
+    {preview&&<div className="setting stacked"><strong>Delete {preview.name}?</strong><p>{Object.entries(preview.records).map(([k,v])=>v+" "+k).join(" · ")}</p><p className="muted">{preview.safe?"Only this empty term will be removed.":!preview.other_active?"Keep at least one usable term.":"Contains records; archive instead."}</p><div><button className="btn small" onClick={()=>setPreview(null)}>Cancel</button> <button className="btn small" disabled={!preview.safe} onClick={async()=>{try{await api.deleteSemester(term.id,preview);setPreview(null);await onSaved();refresh()}catch(e){setPreview(null);toast({text:errorMessage(e),tone:"error"})}}}>Confirm permanent deletion</button></div></div>}
+    </div>
   );
 }

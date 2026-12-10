@@ -102,6 +102,11 @@ fn undo_change(state: State<AppState>, change_id: i64) -> R<WriteResult<Value>> 
 }
 
 #[tauri::command]
+fn create_appointment(state: State<AppState>, appointment: NewAppointment) -> R<WriteResult<Item>> {
+    with(&state, |s| s.create_appointment(appointment))
+}
+
+#[tauri::command]
 fn create_task(state: State<AppState>, task: NewTask) -> R<WriteResult<Item>> {
     with(&state, |s| s.create_task(task))
 }
@@ -151,6 +156,29 @@ fn recent_changes(state: State<AppState>, limit: Option<i64>) -> R<Vec<Change>> 
     with(&state, |s| s.recent_changes(limit.unwrap_or(30)))
 }
 
+#[tauri::command]
+fn archive_semester(state: State<AppState>, id:String, archived:bool)->R<()> {with(&state,|s|s.archive_semester(&id,archived))}
+#[tauri::command]
+fn preview_delete_semester(state: State<AppState>,id:String)->R<Value>{with(&state,|s|s.preview_delete_semester(&id))}
+#[tauri::command]
+fn delete_semester(state: State<AppState>,id:String,preview:Value)->R<()>{with(&state,|s|s.delete_semester(&id,preview))}
+#[tauri::command]
+fn shopping(state: State<AppState>)->R<Vec<Value>>{with(&state,|s|s.shopping())}
+#[tauri::command]
+fn open_shopping_link(state:State<AppState>,id:String)->R<()> {
+    let link=with(&state,|s| {
+        let item=s.shopping()?.into_iter().find(|i|i["id"]==id).ok_or_else(||FolioError::NotFound(id))?;
+        let url=tauri::Url::parse(item["link"].as_str().unwrap_or("")).map_err(|_|FolioError::Validation("Invalid link".into()))?;
+        if !matches!(url.scheme(),"http"|"https") || url.host_str().is_none() {return Err(FolioError::Validation("Invalid web link".into()));}
+        Ok(url.to_string())
+    })?;
+    std::process::Command::new("xdg-open").arg(link).spawn().map_err(|e|CmdError{code:"error",message:e.to_string()})?;
+    Ok(())
+}
+#[tauri::command]
+fn shopping_totals(state: State<AppState>)->R<Value>{with(&state,|s|s.shopping_totals())}
+#[tauri::command]
+fn save_shopping(state: State<AppState>,id:Option<String>,patch:Value)->R<WriteResult<Value>>{with(&state,|s|s.save_shopping(id.as_deref(),patch))}
 /// Poll SQLite's data_version on a separate connection; it changes whenever another
 /// connection (the CLI, or this app's own writes) commits. Emits `folio://changed`.
 fn spawn_watcher(app: tauri::AppHandle) {
@@ -195,7 +223,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            app_state,
+            app_state, open_shopping_link, archive_semester, preview_delete_semester, delete_semester, shopping, shopping_totals, save_shopping,
             set_setting,
             create_semester,
             update_semester,
@@ -206,6 +234,7 @@ fn main() {
             reopen_item,
             undo_change,
             create_task,
+            create_appointment,
             update_item,
             delete_task,
             courses,

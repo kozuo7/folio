@@ -47,6 +47,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       go("calendar", "Calendar", "Ctrl 3"),
       go("courses", "Courses", "Ctrl 4"),
       go("settings", "Settings", "Ctrl 5"),
+      go("shopping", "Shopping", "Ctrl 6"),
       { id: "new-task", group: "Actions", label: "New personal task", hint: "Ctrl N", run: () => app.openTaskEditor(null) },
       { id: "import", group: "Actions", label: "Import a Canvas .ics…", hint: "Ctrl I", run: () => app.navigate("import") },
       { id: "search", group: "Actions", label: "Search assignments", hint: "Ctrl F", run: () => app.navigate("assignments", { focusSearch: true }) },
@@ -60,7 +61,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           app.reloadBoot();
         },
       },
-      ...app.boot.semesters
+      ...app.boot.semesters.filter(s=>!s.archived)
         .filter((s) => s.id !== app.semester)
         .map<Cmd>((s) => ({ id: "term-" + s.id, group: "Terms", label: `Switch to ${s.name}`, run: () => app.setSemester(s.id) })),
     ];

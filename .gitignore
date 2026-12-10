@@ -30,3 +30,7 @@
 *.sqlite-wal
 *.sqlite-shm
 *.log
+
+/.agents/
+*.pem
+*.key

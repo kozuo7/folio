@@ -10,6 +10,7 @@ import { OverviewView } from "./views/Overview";
 import { AssignmentsView } from "./views/Assignments";
 import { CalendarView } from "./views/Calendar";
 import { CoursesView } from "./views/Courses";
+import { ShoppingView } from "./views/Shopping";
 import { SettingsView } from "./views/Settings";
 import { ImportView } from "./views/Import";
 
@@ -24,6 +25,8 @@ export default function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const settingsReturn=useRef<HTMLElement|null>(null);
   const [view, setView] = useState<View>("overview");
   const [navOpts, setNavOpts] = useState<AppCtx["navOpts"]>({ nonce: 0 });
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -91,6 +94,7 @@ export default function App() {
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
 
   const navigate = useCallback<AppCtx["navigate"]>((v, opts) => {
+    if(v==="settings"){settingsReturn.current=document.activeElement as HTMLElement;setSettingsOpen(true);return;}
     setView(v);
     setNavOpts((o) => ({ ...(opts ?? {}), nonce: o.nonce + 1 }));
   }, []);
@@ -189,6 +193,7 @@ export default function App() {
   // Global shortcuts.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if(settingsOpen)return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -203,14 +208,14 @@ export default function App() {
       } else if (mod && e.key.toLowerCase() === "i") {
         e.preventDefault();
         navigate("import");
-      } else if (mod && !e.shiftKey && /^[1-5]$/.test(e.key)) {
+      } else if (mod && !e.shiftKey && /^[1-6]$/.test(e.key)) {
         e.preventDefault();
-        navigate((["overview", "assignments", "calendar", "courses", "settings"] as View[])[Number(e.key) - 1]);
+        navigate((["overview", "assignments", "calendar", "courses", "settings", "shopping"] as View[])[Number(e.key) - 1]);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate]);
+  }, [navigate,settingsOpen]);
 
   const ctx = useMemo<AppCtx | null>(() => {
     if (!boot) return null;
@@ -260,7 +265,8 @@ export default function App() {
             {view === "assignments" && <AssignmentsView />}
             {view === "calendar" && <CalendarView />}
             {view === "courses" && <CoursesView />}
-            {view === "settings" && <SettingsView />}
+
+            {view === "shopping" && <ShoppingView />}
             {view === "import" && <ImportView />}
           </div>
         </main>
@@ -279,6 +285,7 @@ export default function App() {
           e.target.value = "";
         }}
       />
+      {settingsOpen && <SettingsView onClose={()=>{setSettingsOpen(false);requestAnimationFrame(()=>{const target=settingsReturn.current;if(target?.isConnected)target.focus();else document.querySelector<HTMLElement>('[title="Settings (Ctrl+5)"]')?.focus()})}} />}
       {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} />}
       {editor && <TaskEditor item={editor.item} defaults={editor.defaults} onClose={() => setEditor(null)} />}
       {dragging && (

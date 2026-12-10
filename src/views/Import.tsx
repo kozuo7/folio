@@ -86,7 +86,7 @@ export function ImportView() {
             Import into
           </label>
           <select id="import-term" value={target} onChange={(e) => setTarget(e.target.value)} data-testid="import-term">
-            {boot.semesters.map((s) => (
+            {boot.semesters.filter(s=>!s.archived).map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
               </option>

@@ -10,7 +10,7 @@ export function statusText(i: Item): string {
 }
 
 export function CourseTag({ item }: { item: Item }) {
-  if (!item.course) return <span className="course muted">{item.kind === "task" ? "Personal" : "No course"}</span>;
+  if (!item.course) return <span className="course muted">{item.source === "local" ? "Personal" : "No course"}</span>;
   return (
     <span className="course" title={item.course.name}>
       <span className={`dot dot-${item.course.color}`} aria-hidden="true" />

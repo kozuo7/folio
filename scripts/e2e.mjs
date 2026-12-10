@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 const WD = process.env.WEBDRIVER_URL ?? "http://127.0.0.1:4444";
 const APP = process.env.FOLIO_APP ?? "/work/target/release/folio-desktop";
 const CLI = process.env.FOLIO_CLI ?? "/work/target/release/folio";
-const SHOTS = process.env.SHOTS ?? "/work/screenshots";
+const SHOTS = process.env.SHOTS ?? "/work/tmp/settings-shopping-e2e";
 const PHASE = process.env.PHASE ?? "main"; // main | narrow
 const EL = "element-6066-11e4-a52e-4f735466cecf";
 mkdirSync(SHOTS, { recursive: true });
@@ -238,15 +238,19 @@ async function main() {
     await shot("10-command-palette-1280x800");
     await keys("");
     await keys("", "5");
-    await waitFor("settings", async () => (await bodyText()).includes("Recent changes"));
+    await waitFor("settings", async () => (await bodyText()).includes("Manage semesters"));
+    await exec("Array.from(document.querySelectorAll('dialog button')).find(b=>b.textContent==='Advanced').click()");
+    await waitFor("advanced", async () => (await bodyText()).includes("Recent changes"));
     const st = await bodyText();
-    check("settings shows data location", st.includes("/work/tmp/e2e-data/folio.db"));
+    check("settings shows data location", st.includes(`${process.env.FOLIO_DATA_DIR ?? "/work/tmp/e2e-data"}/folio.db`));
     await settle();
     await shot("11-settings-1280x800");
     // light theme
+    await exec("Array.from(document.querySelectorAll('dialog button')).find(b=>b.textContent==='General').click()");
     cli("semesters");
     await exec(`document.querySelectorAll('.segmented[aria-label=Theme] button')[2].click()`);
     await waitFor("light theme", async () => (await exec("return document.documentElement.dataset.theme")) === "light");
+    await keys("");
     await keys("", "1");
     await settle();
     await shot("12-overview-light-1280x800");
@@ -277,6 +281,7 @@ async function main() {
     await waitFor("settings", async () => (await bodyText()).includes("Appearance"));
     await exec(`document.querySelectorAll('.segmented[aria-label=Theme] button')[1].click()`);
     await waitFor("dark theme", async () => (await exec("return document.documentElement.dataset.theme")) === "dark");
+    await keys("");
     await keys("", "1");
     await sleep(400);
     await shot("22-overview-1024x700");
@@ -297,6 +302,7 @@ async function main() {
       check(`no horizontal scrolling at 1024 wide (${name.split("-")[1]})`, ov === false);
       await shot(name);
     }
+    await keys("");
     await dropFile("canvas-fall-2026.ics", fixture("canvas-fall-2026.ics"));
     await waitFor("preview", async () => !!(await exec("return document.querySelector('[data-testid=import-preview]')")));
     await sleep(300);
@@ -311,6 +317,7 @@ async function main() {
 
   await req("DELETE", `/session/${sid}`);
   const failed = results.filter((r) => !r.ok);
+  mkdirSync(`${SHOTS}/../tmp`, { recursive: true });
   writeFileSync(`${SHOTS}/../tmp/e2e-${PHASE}-results.json`, JSON.stringify(results, null, 2));
   console.log(`\n${results.length - failed.length}/${results.length} checks passed (${PHASE})`);
   process.exit(failed.length ? 1 : 0);

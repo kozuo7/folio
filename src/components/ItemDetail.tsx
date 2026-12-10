@@ -34,23 +34,24 @@ export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void 
     }
   };
 
+  const appointment = item.kind === "event" && item.source === "local";
   const done = item.status === "done";
   return (
     <div className="detail" aria-label="Item details">
       <div className="detail-head">
-        <p className="stamp">{item.kind === "task" ? "Personal task" : item.kind === "event" ? "Calendar event" : TYPE_LABEL[item.type ?? ""] ?? "Assignment"}</p>
+        <p className="stamp">{item.kind === "task" ? "Personal task" : item.kind === "event" ? (appointment ? "Personal appointment" : "Calendar event") : TYPE_LABEL[item.type ?? ""] ?? "Assignment"}</p>
         <button className="icon-btn" onClick={onClose} aria-label="Close details" title="Close (Esc)">
           <IconClose size={14} />
         </button>
       </div>
       <h2 className="detail-title">{item.title}</h2>
       <dl className="facts">
-        <dt>Due</dt>
+        <dt>{item.kind === "event" ? "When" : "Due"}</dt>
         <dd className="num">
           {longDate(item.due_date)} · {item.all_day ? "all day" : time12(item.due_time)}
-          <span className="muted"> — {relativeDay(item.due_date, boot.today)}{!item.all_day && item.status === "open" ? `, ${untilInstant(item.due_at, boot.now)}` : ""}</span>
+          <span className="muted"> — {relativeDay(item.due_date, boot.today)}{item.kind !== "event" && !item.all_day && item.status === "open" ? `, ${untilInstant(item.due_at, boot.now)}` : ""}</span>
         </dd>
-        <dt>Course</dt>
+        <dt>{appointment ? "Calendar" : "Course"}</dt>
         <dd>
           <CourseTag item={item} />
         </dd>
@@ -75,6 +76,7 @@ export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void 
         <dd className="num muted">{item.id}</dd>
       </dl>
 
+      {appointment && <div className="detail-actions"><button className="btn ghost" onClick={() => openTaskEditor(item)}>Edit</button></div>}
       {item.kind !== "event" && (
         <div className="detail-actions">
           <button className={"btn" + (done ? "" : " primary")} onClick={() => toggleItem(item)} data-testid="detail-toggle">

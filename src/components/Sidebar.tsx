@@ -8,6 +8,7 @@ const NAV: { id: View; label: string; icon: (p: { size?: number }) => JSX.Elemen
   { id: "assignments", label: "Assignments", icon: IconList, key: "2" },
   { id: "calendar", label: "Calendar", icon: IconCalendar, key: "3" },
   { id: "courses", label: "Courses", icon: IconCourses, key: "4" },
+  { id: "shopping", label: "Shopping", icon: IconList, key: "6" },
   { id: "settings", label: "Settings", icon: IconSettings, key: "5" },
 ];
 
@@ -106,7 +107,7 @@ function SemesterSwitcher() {
       </button>
       {open && (
         <div className="popover term-menu" role="listbox" aria-label="Terms">
-          {boot.semesters.map((s) => (
+          {boot.semesters.filter(s=>!s.archived).map((s) => (
             <button
               key={s.id}
               role="option"

@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use crate::error::Result;
 use crate::time;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Directory holding `folio.db`. `FOLIO_DATA_DIR` overrides it (tests, alternate profiles);
 /// otherwise `$XDG_DATA_HOME/folio`, i.e. `~/.local/share/folio` on Fedora. The desktop app and
@@ -140,7 +140,7 @@ CREATE TABLE imports (
     warnings    INTEGER NOT NULL
 );
 
--- Append-only local change log. CLI clients can poll it with `folio changes --since`.
+-- Append-only local change log. Rook polls it with `folio changes --since`.
 CREATE TABLE changes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     at          TEXT NOT NULL,
@@ -169,6 +169,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         if version >= SCHEMA_VERSION {
             return Ok(());
         }
+        if version == 0 {
         conn.execute_batch(SCHEMA_V1)?;
         let now = time::fmt_ts(chrono::Utc::now());
         for (pos, (id, name)) in [("fall-2026", "Fall 2026"), ("spring-2027", "Spring 2027")].iter().enumerate() {
@@ -185,6 +186,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         ] {
             conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?;
         }
+        }
+        conn.execute_batch("ALTER TABLE semesters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; CREATE TABLE shopping (id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
     })();

@@ -15,7 +15,7 @@ import { useApp } from "../state";
  */
 
 export function OverviewView() {
-  const { semester, version, boot, openTaskEditor, toast } = useApp();
+  const { semester, version, boot, openTaskEditor, toast, navigate } = useApp();
   const [data, setData] = useState<Overview | null>(null);
   const [selected, setSelected] = useState<Item | null>(null);
 
@@ -80,7 +80,7 @@ export function OverviewView() {
   const todayGroup = data.next_days.find((g) => g.date === data.today);
   const later = data.next_days.filter((g) => g.date !== data.today);
   const paneOpen = !!selected;
-  const select = (i: Item) => setSelected(i);
+  const select = (i: Item) => i.kind === "shopping" ? navigate("shopping", {selectId:i.id}) : setSelected(i);
   const selectNext = () => {
     const next = data.next_deadline;
     if (!next) return;
@@ -103,7 +103,7 @@ export function OverviewView() {
           <IconToday />
           <span>Today</span>
         </button>
-        <button className="tb-btn icon" onClick={() => openTaskEditor(null)} title="Add a personal task (Ctrl+N)" aria-label="Add Task" data-testid="toolbar-add">
+        <button className="tb-btn icon" onClick={() => openTaskEditor(null)} title="Add a task or appointment (Ctrl+N)" aria-label="Add Task" data-testid="toolbar-add">
           <IconPlus />
         </button>
       </Appbar>
@@ -135,7 +135,7 @@ export function OverviewView() {
                     </ul>
                   ) : upcoming === 0 ? (
                     <div className="inset-list inset-empty" data-testid="empty-week">
-                      <p className="quiet-title">Nothing due in the next 7 days.</p>
+                      <p className="quiet-title">Nothing scheduled in the next 7 days.</p>
                       <p className="muted">
                         {data.next_deadline
                           ? `The next deadline is ${data.next_deadline.title}, ${shortDate(data.next_deadline.due_date)}.`
@@ -146,7 +146,7 @@ export function OverviewView() {
                     </div>
                   ) : (
                     <div className="inset-list inset-empty">
-                      <p className="muted">Nothing due today.</p>
+                      <p className="muted">Nothing scheduled today.</p>
                     </div>
                   )}
                 </section>
@@ -223,7 +223,7 @@ function OvRow({
 }) {
   const { toggleItem } = useApp();
   const done = item.status === "done";
-  const event = item.kind === "event";
+  const event = item.kind === "event" || item.kind === "shopping";
   const when = item.all_day ? "All day" : time12(item.due_time);
   const cls = ["ov-row", done ? "is-done" : "", item.overdue ? "is-overdue" : "", selected ? "is-selected" : ""].join(" ");
   return (
@@ -280,13 +280,13 @@ function OvRow({
                   {courseLabel(item.course)}
                 </span>
               </>
-            ) : item.kind === "task" ? (
+            ) : item.kind === "shopping" ? ("Shopping") : item.source === "local" ? (
               "Personal"
             ) : (
               "No course"
             )}
           </span>
-          {event && <span>Calendar event</span>}
+          {event && item.source === "ics" && <span>Calendar event</span>}
           {item.not_in_latest_import && (
             <span className="ov-flag" title="This item wasn't in the most recent import. It was kept, not deleted.">
               Not in latest import

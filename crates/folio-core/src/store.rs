@@ -82,7 +82,7 @@ fn row_to_item(r: &Row, now: &str) -> rusqlite::Result<Item> {
 /// Columns a change-log snapshot captures and an undo restores.
 const SNAP_COLS: &[&str] = &[
     "status", "completed_at", "title", "due_date", "due_time", "all_day", "due_at", "course_id", "course_override",
-    "notes", "item_type", "type_override", "deleted_at",
+    "notes", "item_type", "type_override", "deleted_at", "kind", "location",
 ];
 
 fn snapshot(tx: &Connection, id: &str) -> Result<Value> {
@@ -110,11 +110,12 @@ fn snapshot(tx: &Connection, id: &str) -> Result<Value> {
 }
 
 fn restore(tx: &Connection, id: &str, snap: &Value, now: &str) -> Result<()> {
-    let sets: Vec<String> = SNAP_COLS.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 2)).collect();
-    let sql = format!("UPDATE items SET {}, updated_at = ?{} WHERE id = ?1", sets.join(", "), SNAP_COLS.len() + 2);
+    let cols: Vec<_> = SNAP_COLS.iter().copied().filter(|c| snap.get(*c).is_some()).collect();
+    let sets: Vec<String> = cols.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 2)).collect();
+    let sql = format!("UPDATE items SET {}, updated_at = ?{} WHERE id = ?1", sets.join(", "), cols.len() + 2);
     let mut vals: Vec<Box<dyn ToSql>> = vec![Box::new(id.to_string())];
-    for c in SNAP_COLS {
-        let v = snap.get(*c).cloned().unwrap_or(Value::Null);
+    for c in cols {
+        let v = snap.get(c).cloned().unwrap_or(Value::Null);
         let b: Box<dyn ToSql> = match v {
             Value::Null => Box::new(Option::<String>::None),
             Value::Number(n) => Box::new(n.as_i64().unwrap_or(0)),
@@ -247,12 +248,13 @@ impl Store {
                 }
             }
             "active_semester" => {
-                self.semester(&value)?;
+                if self.semester(&value)?.archived { return validation("Archived term"); }
             }
             _ => return validation(format!("unknown setting {key:?}")),
         }
         let actor = self.actor;
         let tx = self.begin()?;
+        if key == "active_semester" && !tx.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id=?1 AND archived=0)",[&value],|r|r.get::<_,bool>(0))? {return validation("Term unavailable");}
         let before: Option<String> = tx.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
         if before.as_deref() != Some(value.as_str()) {
             tx.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
@@ -270,24 +272,24 @@ impl Store {
     pub fn active_semester(&self) -> Result<String> {
         let active = self.setting("active_semester")?;
         if let Some(a) = active {
-            let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id = ?1)", [&a], |r| r.get(0))?;
+            let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id = ?1 AND archived = 0)", [&a], |r| r.get(0))?;
             if exists {
                 return Ok(a);
             }
         }
-        Ok(self.conn.query_row("SELECT id FROM semesters ORDER BY position LIMIT 1", [], |r| r.get(0))?)
+        Ok(self.conn.query_row("SELECT id FROM semesters WHERE archived = 0 ORDER BY position, id LIMIT 1", [], |r| r.get(0))?)
     }
 
     pub fn semesters(&self) -> Result<Vec<Semester>> {
         let active = self.active_semester()?;
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.name, s.starts_on, s.ends_on, s.position,
-                    (SELECT COUNT(*) FROM items i WHERE i.semester_id = s.id AND i.deleted_at IS NULL)
-               FROM semesters s ORDER BY s.position",
+                    (SELECT COUNT(*) FROM items i WHERE i.semester_id = s.id AND i.deleted_at IS NULL AND NOT (i.kind = 'event' AND i.source = 'local')), s.archived
+               FROM semesters s ORDER BY s.position, s.id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
-            Ok(Semester { active: id == active, id, name: r.get(1)?, starts_on: r.get(2)?, ends_on: r.get(3)?, position: r.get(4)?, item_count: r.get(5)? })
+            Ok(Semester { active: id == active, id, name: r.get(1)?, starts_on: r.get(2)?, ends_on: r.get(3)?, position: r.get(4)?, item_count: r.get(5)?, archived: r.get(6)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -375,6 +377,100 @@ impl Store {
         )?;
         tx.commit()?;
         self.semester(id)
+    }
+
+    pub fn shopping(&self) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare("SELECT data FROM shopping ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_,String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().map(|s| serde_json::from_str(&s).unwrap()).collect())
+    }
+    pub fn save_shopping(&mut self, id: Option<&str>, patch: Value) -> Result<WriteResult<Value>> {
+        let actor = self.actor;
+        let tx = self.begin()?;
+        let updating=id.is_some();
+        let id = id.map(str::to_owned).unwrap_or_else(|| crate::ids::new_id('s'));
+        let before = Self::shopping_snapshot(&tx,&id)?;
+        if updating && before.is_none() {return Err(FolioError::NotFound(id));}
+        let mut item = before.clone().unwrap_or(json!({"id":id,"title":"","status":"to-buy","estimate_cents":null,"actual_cents":null,"link":null,"note":null,"date":null}));
+        if !updating && before.is_some() {return Err(FolioError::Conflict("Shopping ID collision; retry".into()));}
+        if before.is_none() && patch.get("title").is_none() { return validation("Title required"); }
+        for (k,v) in patch.as_object().ok_or_else(|| FolioError::Validation("Expected object".into()))? {
+            match k.as_str() {
+                "title" => { clean_title(v.as_str().unwrap_or(""))?; }
+                "status" => if !matches!(v.as_str(),Some("to-buy"|"waiting"|"bought")) {return validation("Invalid status");},
+                "estimate_cents"|"actual_cents" => if !v.is_null() && !v.as_i64().is_some_and(|n| (0..=100000000000).contains(&n)) {return validation("Price must be nonnegative integer cents");},
+                "date" => if !v.is_null() {let date=time::parse_date(v.as_str().unwrap_or(""))?; if !(2000..=2100).contains(&chrono::Datelike::year(&date)){return validation("Date must be between 2000 and 2100");}},
+                "note" => if !v.is_null() && v.as_str().is_none() {return validation("Invalid note");},
+                "link" => if !v.is_null() && !v.as_str().is_some_and(|s| (s.starts_with("https://") || s.starts_with("http://")) && !s.chars().any(|c| c.is_whitespace() || c.is_control())) {return validation("Use an HTTP or HTTPS link");},
+                _ => return validation("Unknown shopping field"),
+            }
+            item[k] = match k.as_str() {
+                "title" => json!(clean_title(v.as_str().unwrap_or(""))?),
+                "date" if !v.is_null() => json!(time::parse_date(v.as_str().unwrap_or(""))?.to_string()),
+                _ => v.clone(),
+            };
+        }
+        if before.as_ref()==Some(&item) {return Ok(WriteResult{changed:false,change_id:None,item});}
+        tx.execute("INSERT INTO shopping(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![id,item.to_string()])?;
+        let cid=Self::log(&tx,actor,"shopping.save",Some(&id),None,&format!("{} shopping: {}", if updating {"Updated"} else {"Added"},item["title"].as_str().unwrap_or("")),before.as_ref(),Some(&item))?;
+        tx.commit()?;
+        Ok(WriteResult{changed:true,change_id:Some(cid),item})
+    }
+    fn shopping_snapshot(conn:&Connection,id:&str)->Result<Option<Value>> {
+        let s: Option<String> = conn.query_row("SELECT data FROM shopping WHERE id=?1",[id],|r|r.get(0)).optional()?;
+        Ok(s.map(|s|serde_json::from_str(&s).unwrap()))
+    }
+    pub fn shopping_totals(&self)->Result<Value>{
+        let(mut remaining,mut spent,mut remaining_unpriced,mut spent_unpriced)=(0i64,0i64,0,0);
+        for i in self.shopping()? {
+            if i["status"]=="bought" {if let Some(n)=i["actual_cents"].as_i64(){spent+=n;}else{spent_unpriced+=1;}}
+            else {if let Some(n)=i["estimate_cents"].as_i64(){remaining+=n;}else{remaining_unpriced+=1;}}
+        }
+        Ok(json!({"remaining_cents":remaining,"spent_cents":spent,"remaining_unpriced":remaining_unpriced,"spent_unpriced":spent_unpriced}))
+    }
+    pub fn archive_semester(&mut self, id: &str, archived: bool) -> Result<()> {
+        let actor = self.actor;
+        let tx = self.begin()?;
+        if tx.execute("UPDATE semesters SET archived=?2 WHERE id=?1", params![id, archived])? == 0 {
+            return validation("Unknown term");
+        }
+        Self::ensure_active(&tx)?;
+        Self::log(&tx, actor, "semester.archive", None, Some(id), if archived {"Archived term"} else {"Restored term"}, None, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn ensure_active(tx: &Connection) -> Result<()> {
+        let fallback: Option<String> = tx.query_row("SELECT id FROM semesters WHERE archived=0 ORDER BY position,id LIMIT 1", [], |r| r.get(0)).optional()?;
+        let fallback = fallback.ok_or_else(|| FolioError::Validation("Keep at least one usable term".into()))?;
+        tx.execute("UPDATE settings SET value=?1 WHERE key='active_semester' AND value NOT IN (SELECT id FROM semesters WHERE archived=0)", [fallback])?;
+        Ok(())
+    }
+    fn deletion_preview(conn: &Connection, id: &str) -> Result<Value> {
+        let term: String = conn.query_row("SELECT name FROM semesters WHERE id=?1", [id], |r| r.get(0))?;
+        let mut counts = serde_json::Map::new();
+        for table in ["items","courses","course_labels","imports"] {
+            let n: i64 = conn.query_row(&format!("SELECT count(*) FROM {table} WHERE semester_id=?1"), [id], |r| r.get(0))?;
+            counts.insert(table.into(), json!(n));
+        }
+        let revision: i64 = conn.query_row("SELECT coalesce(max(id),0) FROM changes", [], |r| r.get(0))?;
+        let other_active: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM semesters WHERE id<>?1 AND archived=0)",[id],|r|r.get(0))?;
+        let safe = other_active && counts.values().all(|v| v.as_i64()==Some(0));
+        Ok(json!({"id":id,"name":term,"records":counts,"revision":revision,"safe":safe,"other_active":other_active}))
+    }
+    pub fn preview_delete_semester(&self, id: &str) -> Result<Value> {
+        Self::deletion_preview(&self.conn,id)
+    }
+    pub fn delete_semester(&mut self, id: &str, preview: Value) -> Result<()> {
+        let actor = self.actor;
+        let tx = self.begin()?;
+        let current = Self::deletion_preview(&tx,id)?;
+        if current != preview { return validation("Preview expired; review again"); }
+        if current["safe"] != true { return validation("Term contains records or is the last usable term; archive only when safe"); }
+        tx.execute("DELETE FROM semesters WHERE id=?1",[id])?;
+        Self::ensure_active(&tx)?;
+        Self::log(&tx,actor,"semester.delete",None,Some(id),"Deleted empty term",Some(&current),None)?;
+        tx.commit()?;
+        Ok(())
     }
 
     // ───────────────────────── courses ─────────────────────────
@@ -517,7 +613,7 @@ impl Store {
         };
         if f.semester.as_deref() != Some("all") {
             let sem = self.resolve_semester(f.semester.as_deref())?;
-            push(&mut sql, " AND i.semester_id = ?", Box::new(sem));
+            push(&mut sql, " AND (i.semester_id = ? OR (i.kind = 'event' AND i.source = 'local'))", Box::new(sem));
         }
         let kinds: Vec<String> = if f.kinds.is_empty() { WORK_KINDS.iter().map(|s| s.to_string()).collect() } else { f.kinds.clone() };
         for k in &kinds {
@@ -563,7 +659,7 @@ impl Store {
         if f.unclear_only {
             sql.push_str(" AND i.item_type IS NULL AND i.kind != 'event'");
         }
-        sql.push_str(" ORDER BY i.due_at, i.title");
+        sql.push_str(" ORDER BY i.due_at, i.title, i.id");
         if let Some(l) = f.limit {
             sql.push_str(&format!(" LIMIT {}", l.clamp(1, 10_000)));
         }
@@ -669,10 +765,52 @@ impl Store {
         Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&id)? })
     }
 
+    /// Local events are global in agenda queries; the semester FK records their origin only.
+    pub fn create_appointment(&mut self, a: NewAppointment) -> Result<WriteResult<Item>> {
+        let sem = self.resolve_semester(None)?;
+        let title = clean_title(&a.title)?;
+        let (date, t, all_day, at) = self.due_fields(&a.due_date, Some(&a.due_time))?;
+        if all_day { return validation("appointments require a time"); }
+        let notes = a.notes.as_deref().map(clean_notes).transpose()?.flatten();
+        let location = a.location.as_deref().map(clean_notes).transpose()?.flatten();
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let id = import::unique_id(&tx, 'e', "items")?;
+        tx.execute("INSERT INTO items (id, semester_id, kind, source, title, item_type, all_day, due_date, due_time, due_at, notes, location, created_at, updated_at)
+            VALUES (?1, ?2, 'event', 'local', ?3, 'event', 0, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![id, sem, title, date, t, at, notes, location, now])?;
+        let after = snapshot(&tx, &id)?;
+        let cid = Self::log(&tx, actor, "appointment.create", Some(&id), Some(&sem), &format!("Added appointment: {title}"), None, Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&id)? })
+    }
+
+    /// Explicitly convert one verified, open, timed, course-free local task, preserving its ID and data.
+    pub fn convert_appointment(&mut self, id: &str) -> Result<WriteResult<Item>> {
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let item = tx.query_row(&format!("SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id WHERE i.id = ?1 AND i.deleted_at IS NULL"), [id], |r| row_to_item(r, &now)).optional()?
+            .ok_or_else(|| FolioError::NotFound(id.into()))?;
+        if item.kind != "task" || item.source != "local" || item.all_day || item.course.is_some() || item.status != "open" {
+            return validation("conversion requires an open, timed, course-free local task");
+        }
+        let before = snapshot(&tx, id)?;
+        tx.execute("UPDATE items SET kind = 'event', item_type = 'event', updated_at = ?2 WHERE id = ?1", params![id, now])?;
+        let after = snapshot(&tx, id)?;
+        let cid = Self::log(&tx, actor, "appointment.convert", Some(id), Some(&item.semester_id), &format!("Converted appointment: {}", item.title), Some(&before), Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(id)? })
+    }
+
     pub fn update_item(&mut self, id: &str, p: ItemPatch) -> Result<WriteResult<Item>> {
         let item = self.item(id)?;
         let is_task = item.kind == "task";
-        if !is_task && (p.title.is_some() || p.due_date.is_some() || p.due_time.is_some() || p.notes.is_some()) {
+        let appointment = item.kind == "event" && item.source == "local";
+        if appointment && (p.course_id.is_some() || p.item_type.is_some()) { return validation("appointments have no course or assignment type"); }
+        if !appointment && p.location.is_some() { return validation("only personal appointments have an editable location"); }
+        if !is_task && !appointment && (p.title.is_some() || p.due_date.is_some() || p.due_time.is_some() || p.notes.is_some()) {
             return validation("imported items keep the title, date and notes from Canvas; you can change their course or type");
         }
         let mut sets: Vec<(&str, Box<dyn ToSql>)> = Vec::new();
@@ -686,11 +824,13 @@ impl Store {
                 None => item.due_time.clone(),
             };
             let (d, t, all_day, at) = self.due_fields(&date, time_s.as_deref())?;
+            if appointment && all_day { return validation("appointments require a time"); }
             sets.push(("due_date", Box::new(d)));
             sets.push(("due_time", Box::new(t)));
             sets.push(("all_day", Box::new(all_day as i64)));
             sets.push(("due_at", Box::new(at)));
         }
+        if let Some(l) = &p.location { sets.push(("location", Box::new(clean_notes(l)?))); }
         if let Some(n) = &p.notes {
             sets.push(("notes", Box::new(clean_notes(n)?)));
         }
@@ -736,7 +876,7 @@ impl Store {
             drop(tx);
             return Ok(WriteResult { changed: false, change_id: None, item });
         }
-        let action = if is_task { "task.update" } else { "item.update" };
+        let action = if appointment { "appointment.update" } else if is_task { "task.update" } else { "item.update" };
         let cid = Self::log(&tx, actor, action, Some(&item.id), Some(&item.semester_id), &format!("Edited: {}", item.title), Some(&before), Some(&after))?;
         tx.commit()?;
         Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&item.id)? })
@@ -778,17 +918,30 @@ impl Store {
         if let Some(u) = undone_by {
             return Err(FolioError::Conflict(format!("change #{change_id} was already undone by #{u}")));
         }
-        if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update") {
+        if action == "shopping.save" {
+            let id=item_id.ok_or_else(|| FolioError::Validation("Missing ID".into()))?;
+            let current=Self::shopping_snapshot(&tx,&id)?;
+            let expected=after.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            if current!=expected {return validation("Shopping item changed; undo refused");}
+            let previous=before.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            if let Some(v)=&previous {tx.execute("UPDATE shopping SET data=?2 WHERE id=?1",params![id,v.to_string()])?;}else{tx.execute("DELETE FROM shopping WHERE id=?1",[&id])?;}
+            let cid=Self::log(&tx,actor,"undo",Some(&id),None,"Undid shopping change",current.as_ref(),previous.as_ref())?;
+            tx.execute("UPDATE changes SET undone_by=?2 WHERE id=?1",params![change_id,cid])?;
+            tx.commit()?;
+            return Ok(WriteResult{changed:true,change_id:Some(cid),item:previous.unwrap_or(json!({"id":id,"deleted":true}))});
+        }
+        if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert") {
             return validation(format!("{action} changes can't be undone"));
         }
         let item_id = item_id.ok_or_else(|| FolioError::Other("change has no item".into()))?;
         let current = snapshot(&tx, &item_id)?;
         let after_v: Value = serde_json::from_str(after.as_deref().unwrap_or("null")).unwrap_or(Value::Null);
-        if current != after_v {
+        if after_v.as_object().map_or(true, |m| m.iter().any(|(k, v)| current.get(k) != Some(v)))
+            || (after_v.get("kind").is_none() && current.get("kind") == Some(&json!("event")) && action.starts_with("task.")) {
             return Err(FolioError::Conflict(format!("item {item_id} changed after #{change_id}; undo would overwrite newer edits")));
         }
         match action.as_str() {
-            "task.create" => {
+            "task.create" | "appointment.create" => {
                 tx.execute("UPDATE items SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1", params![item_id, now])?;
             }
             _ => {
@@ -812,7 +965,7 @@ impl Store {
             id: r.get(0)?,
             at: r.get(1)?,
             actor: r.get(2)?,
-            undoable: undone_by.is_none() && matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update"),
+            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert"),
             action,
             item_id: r.get(4)?,
             semester_id: r.get(5)?,
@@ -879,7 +1032,17 @@ impl Store {
         let base = ItemFilter { semester: Some(sem.clone()), ..Default::default() };
 
         let overdue = self.items(&ItemFilter { overdue: true, ..base.clone() })?;
-        let window = self.items(&ItemFilter { due_from: Some(today.to_string()), due_to: Some(horizon.to_string()), ..base.clone() })?;
+        let mut window = self.items(&ItemFilter { kinds: vec!["assignment".into(), "task".into(), "event".into()], due_from: Some(today.to_string()), due_to: Some(horizon.to_string()), ..base.clone() })?;
+        for shop in self.shopping()? {
+            if let Some(date) = shop["date"].as_str() {
+                if date >= today.to_string().as_str() && date <= horizon.to_string().as_str() {
+                    let (_,_,_,due_at)=self.due_fields(date,None)?;
+                    window.push(Item {id:shop["id"].as_str().unwrap().into(),semester_id:String::new(),kind:"shopping".into(),source:"local".into(),item_type:None,type_unclear:false,title:shop["title"].as_str().unwrap().into(),course:None,course_label:None,course_override:false,all_day:true,due_date:date.into(),due_time:None,due_at,ends_at:None,location:None,notes:None,status:if shop["status"]=="bought" {"done"}else{"open"}.into(),completed_at:None,overdue:false,not_in_latest_import:false,created_at:String::new(),updated_at:String::new()});
+                }
+            }
+        }
+        window.sort_by(|a,b| a.due_date.cmp(&b.due_date).then(a.due_at.cmp(&b.due_at)).then(a.title.cmp(&b.title)));
+        let has_shopping = window.iter().any(|i|i.kind=="shopping");
         let mut next_days: Vec<DayGroup> = Vec::new();
         for it in window.into_iter().filter(|i| !i.overdue) {
             match next_days.last_mut() {
@@ -887,8 +1050,8 @@ impl Store {
                 _ => next_days.push(DayGroup { date: it.due_date.clone(), items: vec![it] }),
             }
         }
-        let due_next_7_open = next_days.iter().flat_map(|g| &g.items).filter(|i| i.status == "open").count() as i64;
-        let done_next_7 = next_days.iter().flat_map(|g| &g.items).filter(|i| i.status == "done").count() as i64;
+        let due_next_7_open = next_days.iter().flat_map(|g| &g.items).filter(|i| WORK_KINDS.contains(&i.kind.as_str()) && i.status == "open").count() as i64;
+        let done_next_7 = next_days.iter().flat_map(|g| &g.items).filter(|i| WORK_KINDS.contains(&i.kind.as_str()) && i.status == "done").count() as i64;
 
         let next_deadline = {
             let sql = format!(
@@ -913,7 +1076,7 @@ impl Store {
             not_in_latest_import: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND missing_since IS NOT NULL")?,
             unclear_count: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND kind = 'assignment' AND (item_type IS NULL OR course_id IS NULL)")?,
             has_imports: count("SELECT COUNT(*) FROM imports WHERE semester_id = ?1")? > 0,
-            has_items: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL")? > 0,
+            has_items: has_shopping || count("SELECT COUNT(*) FROM items WHERE (semester_id = ?1 OR (kind = 'event' AND source = 'local')) AND deleted_at IS NULL")? > 0,
             last_import: self.last_import(&sem)?,
         })
     }

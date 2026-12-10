@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 import type { Boot, Item } from "./api";
 
-export type View = "overview" | "assignments" | "calendar" | "courses" | "settings" | "import";
+export type View = "overview" | "assignments" | "calendar" | "courses" | "settings" | "import" | "shopping";
 
 export type Toast = { id: number; text: string; undo?: () => Promise<void>; tone?: "plain" | "error" };
 

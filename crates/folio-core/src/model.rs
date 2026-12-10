@@ -8,6 +8,7 @@ pub struct Semester {
     pub ends_on: Option<String>,
     pub position: i64,
     pub active: bool,
+    pub archived: bool,
     pub item_count: i64,
 }
 
@@ -155,10 +156,20 @@ pub struct NewTask {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewAppointment {
+    pub title: String,
+    pub due_date: String,
+    pub due_time: String,
+    pub location: Option<String>,
+    pub notes: Option<String>,
+}
+
 /// Partial update. For imported items only `course_id` and `item_type` (and personal notes are
 /// not allowed: imported notes belong to the source) may change; the importer owns the rest.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ItemPatch {
+    pub location: Option<String>,
     pub title: Option<String>,
     pub due_date: Option<String>,
     /// Some("") clears the time (all-day).

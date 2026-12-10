@@ -5,7 +5,7 @@ export type CourseRef = { id: string; name: string; code: string | null; color: 
 export type Item = {
   id: string;
   semester_id: string;
-  kind: "assignment" | "task" | "event";
+  kind: "assignment" | "task" | "event" | "shopping";
   source: "ics" | "local";
   type: string | null;
   type_unclear: boolean;
@@ -35,6 +35,7 @@ export type Semester = {
   ends_on: string | null;
   position: number;
   active: boolean;
+  archived: boolean;
   item_count: number;
 };
 
@@ -213,6 +214,7 @@ export type ItemPatch = Partial<{
   course_id: string;
   notes: string;
   item_type: string;
+  location: string;
 }>;
 
 export type Boot = { settings: Settings; semesters: Semester[]; today: string; now: string };
@@ -224,7 +226,17 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
+export type Shopping = {id:string; title:string; status:string; estimate_cents:number|null; actual_cents:number|null; link:string|null; note:string|null; date:string|null};
+export type DeletePreview = {id:string; name:string; records:Record<string,number>; safe:boolean; other_active:boolean; revision:number};
 export const api = {
+  archiveSemester: (id:string,archived:boolean)=>invoke<void>("archive_semester",{id,archived}),
+  previewDelete: (id:string)=>invoke<DeletePreview>("preview_delete_semester",{id}),
+  deleteSemester: (id:string,preview:DeletePreview)=>invoke<void>("delete_semester",{id,preview}),
+  openShoppingLink:(id:string)=>invoke<void>("open_shopping_link",{id}),
+  shopping: ()=>invoke<Shopping[]>("shopping"),
+  shoppingTotals: ()=>invoke<{remaining_cents:number;spent_cents:number;remaining_unpriced:number;spent_unpriced:number}>("shopping_totals"),
+  saveShopping: (id:string|null,patch:Partial<Shopping>)=>invoke<WriteResult<Shopping>>("save_shopping",{id,patch}),
+
   appState: () => invoke<Boot>("app_state"),
   setSetting: (key: string, value: string) => invoke<Settings>("set_setting", { key, value }),
   createSemester: (name: string, startsOn?: string | null, endsOn?: string | null) =>
@@ -237,6 +249,7 @@ export const api = {
   complete: (id: string) => invoke<WriteResult<Item>>("complete_item", { id }),
   reopen: (id: string) => invoke<WriteResult<Item>>("reopen_item", { id }),
   undo: (changeId: number) => invoke<WriteResult<unknown>>("undo_change", { changeId }),
+  createAppointment: (appointment: { title: string; due_date: string; due_time: string; location: string; notes: string }) => invoke<WriteResult<Item>>("create_appointment", { appointment }),
   createTask: (task: NewTask) => invoke<WriteResult<Item>>("create_task", { task }),
   updateItem: (id: string, patch: ItemPatch) => invoke<WriteResult<Item>>("update_item", { id, patch }),
   deleteTask: (id: string) => invoke<WriteResult<unknown>>("delete_task", { id }),

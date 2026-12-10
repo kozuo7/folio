@@ -1,7 +1,7 @@
 //! `folio` — command-line access to the local Folio planner.
 //!
-//! Same Rust core and same database as the desktop app. Designed to be driven by an
-//! assistant with shell access: every command has `--json`, IDs are stable, writes validate and
+//! Same Rust core and same database as the desktop app. Designed to be driven by Rook (an
+//! assistant with shell access): every command has `--json`, IDs are stable, writes validate and
 //! are logged, and `--dry-run` shows exactly what a write would do without saving it.
 
 use std::process::ExitCode;
@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use chrono::Duration;
 use clap::{Args, Parser, Subcommand};
 use folio_core::error::ErrorBody;
-use folio_core::model::{Item, ItemFilter, ItemPatch, NewTask};
+use folio_core::model::{Item, ItemFilter, ItemPatch, NewAppointment, NewTask};
 use folio_core::{db, time, Actor, FolioError, Result, Store};
 use serde_json::{json, Value};
 
@@ -32,6 +32,8 @@ struct Cli {
 enum Cmd {
     /// Show where the planner database lives.
     Where,
+    #[command(subcommand)]
+    Shopping(ShoppingCmd),
     /// List terms (semesters).
     Semesters,
     /// Add, rename or switch terms.
@@ -76,6 +78,9 @@ enum Cmd {
     /// Personal tasks.
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Timed personal appointments, visible in every term.
+    #[command(subcommand)]
+    Appointment(AppointmentCmd),
     /// Local change log since a timestamp.
     Changes {
         /// RFC 3339 timestamp (2027-01-20T09:00:00Z) or date (2027-01-20, local midnight).
@@ -154,6 +159,29 @@ struct ListArgs {
 }
 
 #[derive(Subcommand)]
+enum AppointmentCmd {
+    Create {
+        #[arg(long)] title: String,
+        #[arg(long)] date: String,
+        #[arg(long)] time: String,
+        #[arg(long)] location: Option<String>,
+        #[arg(long)] notes: Option<String>,
+        #[arg(long)] dry_run: bool,
+    },
+    Edit {
+        id: String,
+        #[arg(long)] title: Option<String>,
+        #[arg(long)] date: Option<String>,
+        #[arg(long)] time: Option<String>,
+        #[arg(long)] location: Option<String>,
+        #[arg(long)] notes: Option<String>,
+        #[arg(long)] dry_run: bool,
+    },
+    /// Convert exactly one verified timed, open, course-free task.
+    Convert { id: String, #[arg(long)] dry_run: bool },
+}
+
+#[derive(Subcommand)]
 enum TaskCmd {
     /// Create a personal task, e.g. `folio task create --title "Study for A+" --due 2027-01-22`.
     Create {
@@ -203,6 +231,15 @@ enum TaskCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ShoppingCmd {
+    List { #[arg(long)] status: Option<String> },
+    Get { id: String },
+    Totals,
+    Add { title: String, #[arg(long)] dry_run: bool },
+    Update { id: String, patch: String, #[arg(long)] dry_run: bool },
+    Status { id: String, status: String, #[arg(long)] dry_run: bool },
+}
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(d) = &cli.data_dir {
@@ -246,7 +283,7 @@ fn human_line(i: &Item) -> String {
     if i.type_unclear {
         flags.push("type unclear");
     }
-    let mark = if i.status == "done" { "[x]" } else { "[ ]" };
+    let mark = if i.kind == "event" { if i.source == "local" { "[Personal]" } else { "[Event]" } } else if i.status == "done" { "[x]" } else { "[ ]" };
     let flags = if flags.is_empty() { String::new() } else { format!("  ({})", flags.join(", ")) };
     format!("{mark} {:<9} {:<20} {:<10} {}{}", i.id, fmt_due(i), course, i.title, flags)
 }
@@ -286,6 +323,18 @@ fn run(cli: Cli) -> Result<()> {
     let tz = store.tz();
 
     match cli.cmd {
+        Cmd::Shopping(cmd) => {
+            let result = match cmd {
+                ShoppingCmd::List{status} => json!(store.shopping()?.into_iter().filter(|i|status.as_ref().map_or(true,|s|i["status"]==*s)).collect::<Vec<_>>()),
+                ShoppingCmd::Get{id} => store.shopping()?.into_iter().find(|i|i["id"]==id).ok_or_else(||FolioError::NotFound(id))?,
+                ShoppingCmd::Totals => store.shopping_totals()?,
+                ShoppingCmd::Add{title,dry_run} => {let mut copy=target(&store,dry_run)?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(None,json!({"title":title}))?; json!({"dry_run":dry_run,"result":r})},
+                ShoppingCmd::Update{id,patch,dry_run} => {let mut copy=target(&store,dry_run)?; let p=serde_json::from_str(&patch).map_err(|e|FolioError::Validation(e.to_string()))?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(Some(&id),p)?; json!({"dry_run":dry_run,"result":r})},
+                ShoppingCmd::Status{id,status,dry_run} => {let mut copy=target(&store,dry_run)?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(Some(&id),json!({"status":status}))?; json!({"dry_run":dry_run,"result":r})},
+            };
+            println!("{}",serde_json::to_string_pretty(&result).unwrap());
+        }
+
         Cmd::Where => unreachable!(),
         Cmd::Semesters => {
             let s = store.semesters()?;
@@ -431,6 +480,27 @@ fn run(cli: Cli) -> Result<()> {
             let r = s.undo(change_id)?;
             write_out(json, dry_run, serde_json::to_value(&r).unwrap(), format!("undid change #{change_id} (logged as #{})", r.change_id.unwrap_or(0)), None);
         }
+        Cmd::Appointment(cmd) => {
+            let (r, dry_run) = match cmd {
+                AppointmentCmd::Create { title, date, time, location, notes, dry_run } => {
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).create_appointment(NewAppointment { title, due_date: date, due_time: time, location, notes })?, dry_run)
+                }
+                AppointmentCmd::Edit { id, title, date, time, location, notes, dry_run } => {
+                    let item = store.item(&id)?;
+                    if item.kind != "event" || item.source != "local" {
+                        return Err(FolioError::Validation("not a personal appointment".into()));
+                    }
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).update_item(&id, ItemPatch { title, due_date: date, due_time: time, location, notes, ..Default::default() })?, dry_run)
+                }
+                AppointmentCmd::Convert { id, dry_run } => {
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).convert_appointment(&id)?, dry_run)
+                }
+            };
+            write_out(json, dry_run, serde_json::to_value(&r).unwrap(), human_line(&r.item), None);
+        }
         Cmd::Task(t) => match t {
             TaskCmd::Create { title, due, time: t, course, notes, semester, dry_run } => {
                 let sem = match semester {
@@ -445,8 +515,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             TaskCmd::Edit { id, title, due, time: t, all_day, course, no_course, notes, dry_run } => {
                 let item = store.item(&id)?;
+                if item.kind != "task" { return Err(FolioError::Validation("not a personal task".into())); }
                 let course_id = if no_course { Some(String::new()) } else { course.map(|c| store.resolve_course(&item.semester_id, &c)).transpose()? };
-                let patch = ItemPatch { title, due_date: due, due_time: if all_day { Some(String::new()) } else { t }, course_id, notes, item_type: None };
+                let patch = ItemPatch { title, due_date: due, due_time: if all_day { Some(String::new()) } else { t }, course_id, notes, ..Default::default() };
                 let mut copy = target(&store, dry_run)?;
                 let s = copy.as_mut().unwrap_or(&mut store);
                 let r = s.update_item(&id, patch)?;

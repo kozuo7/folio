@@ -14,6 +14,8 @@ export function TaskEditor({
   onClose: () => void;
 }) {
   const { semester, semesterName, boot, refresh, toast } = useApp();
+  const [appointment, setAppointment] = useState(item?.kind === "event");
+  const [location, setLocation] = useState(item?.location ?? "");
   const [title, setTitle] = useState(item?.title ?? "");
   const [due, setDue] = useState(item?.due_date ?? defaults?.due_date ?? boot.today);
   const [time, setTime] = useState(item?.due_time ?? "");
@@ -34,10 +36,10 @@ export function TaskEditor({
     setError(null);
     try {
       if (item) {
-        await api.updateItem(item.id, { title, due_date: due, due_time: time, course_id: course, notes });
+        await api.updateItem(item.id, { title, due_date: due, due_time: time, notes, ...(appointment ? { location } : { course_id: course }) });
         toast({ text: `Saved “${title.trim()}”` });
       } else {
-        const r = await api.createTask({ semester, title, due_date: due, due_time: time || null, course_id: course || null, notes: notes || null });
+        const r = appointment ? await api.createAppointment({ title, due_date: due, due_time: time, notes, location }) : await api.createTask({ semester, title, due_date: due, due_time: time || null, course_id: course || null, notes: notes || null });
         const cid = r.change_id;
         toast({
           text: `Added “${r.item.title}”`,
@@ -89,22 +91,29 @@ export function TaskEditor({
       >
         <header className="sheet-head">
           <h2 id="task-editor-title" className="sheet-title">
-            {item ? "Edit task" : "New task"}
+            {item ? (appointment ? "Edit appointment" : "Edit task") : "New task"}
           </h2>
-          <p className="sheet-sub">{item ? item.title : `Personal task in ${semesterName}`}</p>
+          <p className="sheet-sub">{item ? item.title : appointment ? "Personal · all terms" : `Personal task in ${semesterName}`}</p>
         </header>
+        {!item && <label className="field">
+          <span>Kind</span>
+          <select value={appointment ? "appointment" : "task"} onChange={(e) => setAppointment(e.target.value === "appointment")}>
+            <option value="task">Task</option>
+            <option value="appointment">Personal appointment</option>
+          </select>
+        </label>}
         <label className="field">
           <span>Title</span>
           <input ref={titleRef} value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} placeholder="Study for the midterm" required data-testid="task-title" />
         </label>
         <div className="field-row">
           <label className="field">
-            <span>Due date</span>
+            <span>{appointment ? "Date" : "Due date"}</span>
             <input value={due} onChange={(e) => setDue(e.target.value)} placeholder="YYYY-MM-DD" inputMode="numeric" pattern="\d{4}-\d{2}-\d{2}" className="num" data-testid="task-due" />
           </label>
           <label className="field">
-            <span>Time (optional)</span>
-            <input value={time} onChange={(e) => setTime(e.target.value)} placeholder="HH:MM, 24-hour" className="num" pattern="\d{1,2}:\d{2}" />
+            <span>{appointment ? "Time" : "Time (optional)"}</span>
+            <input required={appointment} value={time} onChange={(e) => setTime(e.target.value)} placeholder="HH:MM, 24-hour" className="num" pattern="\d{1,2}:\d{2}" />
           </label>
         </div>
         <div className="chips" role="group" aria-label="Quick due dates">
@@ -114,7 +123,7 @@ export function TaskEditor({
             </button>
           ))}
         </div>
-        <label className="field">
+        {appointment ? <label className="field"><span>Location</span><input value={location} onChange={(e) => setLocation(e.target.value)} /></label> : <label className="field">
           <span>Course</span>
           <select value={course} onChange={(e) => setCourse(e.target.value)}>
             <option value="">Personal (no course)</option>
@@ -124,7 +133,7 @@ export function TaskEditor({
               </option>
             ))}
           </select>
-        </label>
+        </label>}
         <label className="field">
           <span>Notes</span>
           <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={3} maxLength={4000} />
@@ -142,7 +151,7 @@ export function TaskEditor({
             Cancel
           </button>
           <button type="submit" className="btn primary" disabled={busy} data-testid="task-save">
-            {item ? "Save" : "Add task"}
+            {item ? "Save" : appointment ? "Add appointment" : "Add task"}
           </button>
         </footer>
       </form>

@@ -1,4 +1,4 @@
-use folio_core::model::{ItemFilter, ItemPatch, NewTask};
+use folio_core::model::{ItemFilter, ItemPatch, NewAppointment, NewTask};
 use folio_core::{Actor, Store};
 
 fn fixture(name: &str) -> String {
@@ -264,7 +264,7 @@ fn overview_groups_next_seven_days() {
     assert_eq!(overdue, ["Reading Response 8: Temple Registers", "Problem Set 9", "Vocabulary Journal, Week 13"]);
     assert_eq!(o.next_days.first().unwrap().date, "2026-12-08");
     assert_eq!(o.next_days.last().unwrap().date, "2026-12-14");
-    assert!(o.next_days.iter().flat_map(|g| &g.items).all(|i| i.kind != "event"));
+    assert!(o.next_days.iter().flat_map(|g| &g.items).any(|i| i.kind == "event"));
     assert_eq!(o.next_deadline.unwrap().title, "Reading Response 9: Kanbun Glosses");
 }
 
@@ -300,4 +300,97 @@ fn search_is_parameterized_and_matches_ids() {
     assert_eq!(f("' OR '1'='1"), 0);
     assert_eq!(f("_"), 0, "underscore is literal, not a wildcard");
     assert_eq!(f(&t.item.id), 1);
+}
+
+#[test]
+fn unified_appointments() {
+    let mut s = store();
+    s.import_commit(Some("fall-2026"), "fall.ics", &fixture("canvas-fall-2026.ics"), None).unwrap();
+    let baseline = s.overview(Some("fall-2026")).unwrap();
+    let a = s.create_appointment(NewAppointment { title: "Synthetic visit".into(), due_date: "2026-12-09".into(), due_time: "10:00".into(), location: Some("Room A".into()), notes: Some("Bring form".into()) }).unwrap().item;
+    let past = s.create_appointment(NewAppointment { title: "Past visit".into(), due_date: "2026-12-07".into(), due_time: "10:00".into(), location: None, notes: None }).unwrap().item;
+    assert!(!past.overdue);
+    for sem in ["fall-2026", "spring-2027"] {
+        let o = s.overview(Some(sem)).unwrap();
+        assert!(o.has_items);
+        assert!(o.next_days.iter().flat_map(|g| &g.items).any(|i| i.id == a.id));
+        assert!(o.overdue.iter().all(|i| i.kind != "event"));
+        assert!(o.next_deadline.as_ref().map_or(true, |i| i.kind != "event"));
+        assert!(s.week(Some(sem), Some("2026-12-09")).unwrap().days.iter().flat_map(|g| &g.items).any(|i| i.id == a.id));
+        assert!(s.items(&ItemFilter { semester: Some(sem.into()), ..Default::default() }).unwrap().iter().all(|i| i.id != a.id));
+    }
+    let o = s.overview(Some("fall-2026")).unwrap();
+    assert_eq!(o.due_next_7_open, baseline.due_next_7_open);
+    let day = o.next_days.iter().find(|g| g.date == "2026-12-09").unwrap();
+    assert_eq!(day.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Synthetic visit", "Office Hours", "Problem Set 10"]);
+    assert!(s.complete(&a.id).is_err());
+    assert!(s.update_item(&a.id, ItemPatch { due_time: Some("".into()), ..Default::default() }).is_err());
+    let edit = s.update_item(&a.id, ItemPatch { due_time: Some("16:00".into()), location: Some("Room B".into()), ..Default::default() }).unwrap();
+    assert_eq!(edit.item.location.as_deref(), Some("Room B"));
+    s.undo(edit.change_id.unwrap()).unwrap();
+    assert_eq!(s.item(&a.id).unwrap().location.as_deref(), Some("Room A"));
+    let t = s.create_task(NewTask { semester: Some("fall-2026".into()), title: "Legacy visit".into(), due_date: "2026-12-08".into(), due_time: Some("08:00".into()), course_id: None, notes: Some("Preserve".into()) }).unwrap().item;
+    assert!(t.overdue);
+    let c = s.convert_appointment(&t.id).unwrap();
+    assert_eq!(c.item.id, t.id);
+    assert_eq!(c.item.due_at, t.due_at);
+    assert_eq!(c.item.notes, t.notes);
+    assert_eq!(c.item.created_at, t.created_at);
+    assert!(!c.item.overdue);
+    assert!(s.convert_appointment(&a.id).is_err());
+    s.undo(c.change_id.unwrap()).unwrap();
+    assert_eq!(s.item(&t.id).unwrap().kind, "task");
+    assert!(s.item(&t.id).unwrap().overdue);
+    let plan = s.import_preview(Some("fall-2026"), "fall.ics", &fixture("canvas-fall-2026.ics")).unwrap();
+    assert_eq!(plan.counts.missing, 0);
+}
+
+#[test]
+fn shopping_and_term_safety() {
+    use serde_json::json;
+    let mut s=Store::in_memory(Actor::Gui).unwrap();
+    let r=s.save_shopping(None,json!({"title":"Synthetic pens","estimate_cents":123,"date":s.overview(None).unwrap().today})).unwrap();
+    let id=r.item["id"].as_str().unwrap();
+    assert_eq!(s.shopping_totals().unwrap()["remaining_cents"],123);
+    let o=s.overview(None).unwrap();
+    assert!(o.next_days.iter().flat_map(|d| &d.items).any(|i|i.kind=="shopping"));
+    assert_eq!(o.due_next_7_open,0);
+    assert!(o.next_deadline.is_none());
+    let bought=s.save_shopping(Some(id),json!({"status":"bought"})).unwrap();
+    assert_eq!(s.shopping_totals().unwrap()["spent_unpriced"],1);
+    assert_eq!(s.shopping_totals().unwrap()["remaining_cents"],0);
+    assert!(s.undo(r.change_id.unwrap()).is_err());
+    let actual=s.save_shopping(Some(id),json!({"actual_cents":99})).unwrap();
+    assert_eq!(s.shopping_totals().unwrap()["spent_cents"],99);
+    assert_eq!(s.shopping_totals().unwrap()["spent_unpriced"],0);
+    s.undo(actual.change_id.unwrap()).unwrap();
+    s.undo(bought.change_id.unwrap()).unwrap();
+    assert!(s.save_shopping(Some(id),json!({"estimate_cents":1.25})).is_err());
+    assert!(s.save_shopping(Some(id),json!({"link":"file:///tmp/x"})).is_err());
+    let preview=s.preview_delete_semester("fall-2026").unwrap();
+    s.archive_semester("fall-2026",true).unwrap();
+    assert_eq!(s.active_semester().unwrap(),"spring-2027");
+    assert!(s.archive_semester("spring-2027",true).is_err());
+    assert!(s.delete_semester("fall-2026",preview).is_err());
+    let preview=s.preview_delete_semester("fall-2026").unwrap();
+    s.delete_semester("fall-2026",preview).unwrap();
+    assert_eq!(s.shopping().unwrap().len(),1);
+    let preview=s.preview_delete_semester("spring-2027").unwrap();
+    assert!(s.delete_semester("spring-2027",preview).is_err());
+    assert_eq!(s.semesters().unwrap().len(),1);
+}
+
+#[test]
+fn semester_delete_protects_global_appointments_and_other_records() {
+    let mut s=store();
+    let a=s.create_appointment(NewAppointment{title:"Synthetic appointment".into(),due_date:"2026-12-08".into(),due_time:"10:00".into(),location:None,notes:None}).unwrap();
+    let t=s.create_task(NewTask{semester:Some("spring-2027".into()),title:"Synthetic unrelated task".into(),due_date:"2026-12-08".into(),due_time:None,course_id:None,notes:None}).unwrap();
+    let preview=s.preview_delete_semester("fall-2026").unwrap();
+    assert_eq!(preview["safe"],false);
+    assert!(s.delete_semester("fall-2026",preview).is_err());
+    s.archive_semester("fall-2026",true).unwrap();
+    assert!(s.overview(None).unwrap().next_days.iter().flat_map(|d|&d.items).any(|i|i.id==a.item.id));
+    assert_eq!(s.item(&t.item.id).unwrap().semester_id,"spring-2027");
+    s.archive_semester("fall-2026",false).unwrap();
+    assert!(s.conn.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).is_err());
 }
