@@ -3,7 +3,7 @@
   <h1>Folio</h1>
   <p><strong>School and life, in one quiet planner.</strong></p>
   <p>A local-first desktop app for Fedora and a CLI that works with the same data.</p>
-  <p><a href="#what-folio-does">Features</a> · <a href="#try-it-on-fedora">Try it</a> · <a href="#use-it-from-the-terminal">CLI</a></p>
+  <p><a href="#what-folio-does">Features</a> · <a href="#use-folio-with-an-ai-assistant">AI assistant</a> · <a href="#try-it-on-fedora">Try it</a> · <a href="#use-it-from-the-terminal">CLI</a></p>
 </div>
 
 ![Folio's agenda and appointment detail on synthetic demo data](docs/media/overview.png)
@@ -22,6 +22,15 @@ I built Folio because I wanted to see what was due without bouncing between Canv
 | [![Grouped Shopping view with sample categories](docs/media/shopping.png)](docs/media/shopping.png) | [![Compact preferences panel](docs/media/settings.png)](docs/media/settings.png) |
 
 <sub>All screenshots use synthetic data. <a href="docs/media/calendar.png">See the weekly calendar.</a></sub>
+
+## Use Folio with an AI assistant
+
+Ask from your assistant's chat, not from inside Folio. For example:
+
+- **“What's on my agenda?”** The assistant reads your planner through `folio overview --json`.
+- **“Add a study group on January 22 at 2 PM.”** The assistant creates the appointment through the CLI, and it shows up in the desktop app without a reload.
+
+The assistant needs permission to run the Folio CLI on the computer that holds your planner. For example, a ChatGPT assistant with authorized access to that computer can run the same commands you'd run in a terminal. Folio doesn't embed a chatbot, require an AI API key, or upload your planner. An external assistant can see the command output you let it read.
 
 ## Try it on Fedora
 
@@ -56,7 +65,7 @@ For an RPM build, replace `--no-bundle` with `--bundles rpm`. No prebuilt packag
 ./target/release/folio shopping totals --json
 ```
 
-The Tauri/React desktop and Rust CLI share one local SQLite database. Supported CLI writes appear in the open app automatically and can be undone. An assistant can use the same CLI with authorized shell access, but Folio doesn’t embed a chatbot, require an API key, or send planner data to a service.
+The Tauri/React desktop and Rust CLI share one local SQLite database. Supported CLI writes appear in the open app automatically and can be undone.
 
 ## Upgrading an existing planner
 
