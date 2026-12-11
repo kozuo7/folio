@@ -111,4 +111,14 @@ export const IconInfo = (p: P) => (
     <path d="M8 7.25V11M8 5.1v.1" />
   </Svg>
 );
+export const IconPencil = (p: P) => (
+  <Svg {...p}>
+    <path d="M10.8 3.2l2 2L6 12l-2.8.8L4 10z" />
+  </Svg>
+);
+export const IconLink = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 3.5h3.5V7M12.5 3.5 7.5 8.5M7 4.5H4.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V9" />
+  </Svg>
+);
 export const IconDot =({ color }: { color: string }) => <span className={`dot dot-${color}`} aria-hidden="true" />;

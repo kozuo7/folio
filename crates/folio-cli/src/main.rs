@@ -233,13 +233,53 @@ enum TaskCmd {
 
 #[derive(Subcommand)]
 enum ShoppingCmd {
-    List { #[arg(long)] status: Option<String> },
+    /// List items. Every item carries its `category_id` (null = Uncategorized).
+    List {
+        /// to-buy | bought. `waiting` still works and means to-buy.
+        #[arg(long)] status: Option<String>,
+        /// Category id or name, or `uncategorized`.
+        #[arg(long)] category: Option<String>,
+    },
     Get { id: String },
     Totals,
-    Add { title: String, #[arg(long)] dry_run: bool },
+    Add {
+        title: String,
+        /// Category id or name.
+        #[arg(long)] category: Option<String>,
+        #[arg(long)] dry_run: bool,
+    },
     Update { id: String, patch: String, #[arg(long)] dry_run: bool },
+    /// Set to-buy or bought. `waiting` still works and means to-buy.
     Status { id: String, status: String, #[arg(long)] dry_run: bool },
+    /// List, create, rename, recolor and assign categories.
+    #[command(subcommand)]
+    Category(CategoryCmd),
 }
+
+#[derive(Subcommand)]
+enum CategoryCmd {
+    /// Categories with their permanent ids and open item counts.
+    List,
+    /// Add a category. Without --color it takes the next unused accent.
+    Create { name: String, #[arg(long)] color: Option<String>, #[arg(long)] dry_run: bool },
+    /// Rename a category (id or current name). Its id stays the same.
+    Rename { category: String, name: String, #[arg(long)] dry_run: bool },
+    /// amber | teal | periwinkle | rose | moss | copper | plum | sky
+    Recolor { category: String, color: String, #[arg(long)] dry_run: bool },
+    /// Put an item in a category (id or name), or `uncategorized`.
+    Assign { item: String, category: String, #[arg(long)] dry_run: bool },
+}
+
+const WAITING_NOTE: &str = "Waiting is now part of To Buy; treated as to-buy.";
+
+/// Category id for a name or id; `None` means Uncategorized.
+fn shopping_category(store: &Store, s: &str) -> Result<Option<String>> {
+    match s.trim().to_lowercase().as_str() {
+        "uncategorized" | "none" => Ok(None),
+        _ => store.resolve_shopping_category(s).map(Some),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(d) = &cli.data_dir {
@@ -324,14 +364,77 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.cmd {
         Cmd::Shopping(cmd) => {
-            let result = match cmd {
-                ShoppingCmd::List{status} => json!(store.shopping()?.into_iter().filter(|i|status.as_ref().map_or(true,|s|i["status"]==*s)).collect::<Vec<_>>()),
+            let mut note = None;
+            let mut result = match cmd {
+                ShoppingCmd::List { status, category } => {
+                    let status = status.map(|s| if s == "waiting" { note = Some(WAITING_NOTE); "to-buy".to_string() } else { s });
+                    let category = category.map(|c| shopping_category(&store, &c)).transpose()?;
+                    json!(store
+                        .shopping()?
+                        .into_iter()
+                        .filter(|i| status.as_ref().map_or(true, |s| i["status"] == *s))
+                        .filter(|i| category.as_ref().map_or(true, |c| i["category_id"].as_str() == c.as_deref()))
+                        .collect::<Vec<_>>())
+                }
                 ShoppingCmd::Get{id} => store.shopping()?.into_iter().find(|i|i["id"]==id).ok_or_else(||FolioError::NotFound(id))?,
                 ShoppingCmd::Totals => store.shopping_totals()?,
-                ShoppingCmd::Add{title,dry_run} => {let mut copy=target(&store,dry_run)?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(None,json!({"title":title}))?; json!({"dry_run":dry_run,"result":r})},
-                ShoppingCmd::Update{id,patch,dry_run} => {let mut copy=target(&store,dry_run)?; let p=serde_json::from_str(&patch).map_err(|e|FolioError::Validation(e.to_string()))?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(Some(&id),p)?; json!({"dry_run":dry_run,"result":r})},
-                ShoppingCmd::Status{id,status,dry_run} => {let mut copy=target(&store,dry_run)?; let r=copy.as_mut().unwrap_or(&mut store).save_shopping(Some(&id),json!({"status":status}))?; json!({"dry_run":dry_run,"result":r})},
+                ShoppingCmd::Category(CategoryCmd::List) => {
+                    let items = store.shopping()?;
+                    let open = |id: Option<&str>| items.iter().filter(|i| i["status"] != "bought" && i["category_id"].as_str() == id).count();
+                    let mut all = store.shopping_categories()?;
+                    for c in &mut all {
+                        c["open_count"] = json!(open(c["id"].as_str()));
+                    }
+                    json!({ "categories": all, "uncategorized_open_count": open(None) })
+                }
+                write => {
+                    // Every write below: resolve names, then run against the planner or a dry-run copy.
+                    let dry_run = match &write {
+                        ShoppingCmd::Add { dry_run, .. } | ShoppingCmd::Update { dry_run, .. } | ShoppingCmd::Status { dry_run, .. } => *dry_run,
+                        ShoppingCmd::Category(CategoryCmd::Create { dry_run, .. } | CategoryCmd::Rename { dry_run, .. } | CategoryCmd::Recolor { dry_run, .. } | CategoryCmd::Assign { dry_run, .. }) => *dry_run,
+                        _ => unreachable!(),
+                    };
+                    let mut copy = target(&store, dry_run)?;
+                    let s = copy.as_mut().unwrap_or(&mut store);
+                    let r = match write {
+                        ShoppingCmd::Add { title, category, .. } => {
+                            let category = category.map(|c| shopping_category(s, &c)).transpose()?.flatten();
+                            s.save_shopping(None, json!({ "title": title, "category_id": category }))?
+                        }
+                        ShoppingCmd::Update { id, patch, .. } => {
+                            let p: Value = serde_json::from_str(&patch).map_err(|e| FolioError::Validation(e.to_string()))?;
+                            if p["status"] == "waiting" { note = Some(WAITING_NOTE); }
+                            s.save_shopping(Some(&id), p)?
+                        }
+                        ShoppingCmd::Status { id, status, .. } => {
+                            if status == "waiting" { note = Some(WAITING_NOTE); }
+                            s.save_shopping(Some(&id), json!({ "status": status }))?
+                        }
+                        ShoppingCmd::Category(CategoryCmd::Create { name, color, .. }) => s.save_shopping_category(None, Some(&name), color.as_deref())?,
+                        ShoppingCmd::Category(CategoryCmd::Rename { category, name, .. }) => {
+                            let id = s.resolve_shopping_category(&category)?;
+                            s.save_shopping_category(Some(&id), Some(&name), None)?
+                        }
+                        ShoppingCmd::Category(CategoryCmd::Recolor { category, color, .. }) => {
+                            let id = s.resolve_shopping_category(&category)?;
+                            s.save_shopping_category(Some(&id), None, Some(&color))?
+                        }
+                        ShoppingCmd::Category(CategoryCmd::Assign { item, category, .. }) => {
+                            let id = shopping_category(s, &category)?;
+                            s.save_shopping(Some(&item), json!({ "category_id": id }))?
+                        }
+                        _ => unreachable!(),
+                    };
+                    json!({ "dry_run": dry_run, "result": r })
+                }
             };
+            if let Some(n) = note {
+                // A list stays a bare array, so its note goes to stderr.
+                match &mut result {
+                    Value::Object(m) => { m.insert("note".into(), json!(n)); }
+                    _ => eprintln!("note: {n}"),
+                }
+            }
             println!("{}",serde_json::to_string_pretty(&result).unwrap());
         }
 

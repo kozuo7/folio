@@ -30,6 +30,12 @@ impl From<FolioError> for CmdError {
 
 type R<T> = Result<T, CmdError>;
 
+#[derive(serde::Deserialize)]
+struct CategoryPatch {
+    name: Option<String>,
+    color: Option<String>,
+}
+
 fn with<T>(state: &State<AppState>, f: impl FnOnce(&mut Store) -> folio_core::Result<T>) -> R<T> {
     let mut s = state.0.lock().map_err(|_| CmdError { code: "error", message: "planner is busy".into() })?;
     f(&mut s).map_err(CmdError::from)
@@ -163,7 +169,7 @@ fn preview_delete_semester(state: State<AppState>,id:String)->R<Value>{with(&sta
 #[tauri::command]
 fn delete_semester(state: State<AppState>,id:String,preview:Value)->R<()>{with(&state,|s|s.delete_semester(&id,preview))}
 #[tauri::command]
-fn shopping(state: State<AppState>)->R<Vec<Value>>{with(&state,|s|s.shopping())}
+fn shopping_state(state: State<AppState>) -> R<Value> { with(&state, |s| s.shopping_state()) }
 #[tauri::command]
 fn open_shopping_link(state:State<AppState>,id:String)->R<()> {
     let link=with(&state,|s| {
@@ -176,7 +182,13 @@ fn open_shopping_link(state:State<AppState>,id:String)->R<()> {
     Ok(())
 }
 #[tauri::command]
-fn shopping_totals(state: State<AppState>)->R<Value>{with(&state,|s|s.shopping_totals())}
+fn create_shopping_category(state: State<AppState>, name: String, color: Option<String>) -> R<WriteResult<Value>> {
+    with(&state, |s| s.save_shopping_category(None, Some(&name), color.as_deref()))
+}
+#[tauri::command]
+fn update_shopping_category(state: State<AppState>, id: String, patch: CategoryPatch) -> R<WriteResult<Value>> {
+    with(&state, |s| s.save_shopping_category(Some(&id), patch.name.as_deref(), patch.color.as_deref()))
+}
 #[tauri::command]
 fn save_shopping(state: State<AppState>,id:Option<String>,patch:Value)->R<WriteResult<Value>>{with(&state,|s|s.save_shopping(id.as_deref(),patch))}
 /// Poll SQLite's data_version on a separate connection; it changes whenever another
@@ -223,7 +235,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            app_state, open_shopping_link, archive_semester, preview_delete_semester, delete_semester, shopping, shopping_totals, save_shopping,
+            app_state, open_shopping_link, archive_semester, preview_delete_semester, delete_semester, shopping_state, create_shopping_category, update_shopping_category, save_shopping,
             set_setting,
             create_semester,
             update_semester,

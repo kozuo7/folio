@@ -394,3 +394,73 @@ fn semester_delete_protects_global_appointments_and_other_records() {
     s.archive_semester("fall-2026",false).unwrap();
     assert!(s.conn.query_row("PRAGMA foreign_key_check",[],|r|r.get::<_,String>(0)).is_err());
 }
+
+#[test]
+fn shopping_categories_are_shared_stable_and_undoable() {
+    use serde_json::json;
+    let mut s = Store::in_memory(Actor::Cli).unwrap();
+    let names = |s: &Store| s.shopping_categories().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Car", "Training", "Tech"]);
+
+    let made = s.save_shopping_category(None, Some(" Garden "), None).unwrap();
+    let id = made.item["id"].as_str().unwrap().to_string();
+    assert_eq!((made.item["name"].as_str(), made.item["color"].as_str()), (Some("Garden"), Some("rose")), "next unused accent");
+    assert_eq!(s.resolve_shopping_category("GARDEN").unwrap(), id);
+
+    let item = s.save_shopping(None, json!({"title": "Synthetic trowel", "category_id": id})).unwrap().item;
+    let item_id = item["id"].as_str().unwrap();
+    let renamed = s.save_shopping_category(Some(&id), Some("Yard"), None).unwrap();
+    s.save_shopping_category(Some(&id), None, Some("moss")).unwrap();
+    assert_eq!(s.resolve_shopping_category("yard").unwrap(), id, "id survives rename and recolor");
+    assert_eq!(s.shopping().unwrap()[0]["category_id"], json!(id));
+    assert!(!s.save_shopping_category(Some(&id), Some("Yard"), Some("moss")).unwrap().changed);
+
+    for bad in ["", "  ", "Uncategorized", "none", "car"] {
+        assert!(s.save_shopping_category(None, Some(bad), None).is_err(), "{bad:?}");
+    }
+    assert!(s.save_shopping_category(Some(&id), Some("TECH"), None).is_err());
+    assert!(s.save_shopping_category(Some(&id), Some("Yard"), Some("#ff0000")).is_err());
+    assert!(s.save_shopping_category(Some("k-nope"), Some("X"), None).is_err());
+    assert!(s.save_shopping(Some(item_id), json!({"category_id": "k-nope"})).is_err());
+
+    assert!(s.undo(renamed.change_id.unwrap()).is_err(), "recolored since");
+    assert!(s.undo(made.change_id.unwrap()).is_err(), "edited and in use");
+    let moved = s.save_shopping(Some(item_id), json!({"category_id": null})).unwrap();
+    s.undo(moved.change_id.unwrap()).unwrap();
+    assert_eq!(s.shopping().unwrap()[0]["category_id"], json!(id));
+
+    // An undo may not resurrect a category that is gone, or take a name someone else now has.
+    let extra = s.save_shopping_category(None, Some("Extra"), None).unwrap();
+    let extra_id = extra.item["id"].as_str().unwrap().to_string();
+    s.save_shopping(Some(item_id), json!({"category_id": extra_id})).unwrap();
+    assert!(s.undo(extra.change_id.unwrap()).is_err(), "in use");
+    let away = s.save_shopping(Some(item_id), json!({"category_id": null})).unwrap();
+    s.undo(extra.change_id.unwrap()).unwrap();
+    assert!(s.undo(away.change_id.unwrap()).is_err());
+    let car = s.save_shopping_category(Some("k-car"), Some("Auto"), None).unwrap();
+    s.save_shopping_category(None, Some("Car"), None).unwrap();
+    assert!(s.undo(car.change_id.unwrap()).is_err());
+}
+
+#[test]
+fn shopping_waiting_folds_and_purchase_dates_are_never_invented() {
+    use serde_json::json;
+    let mut s = Store::in_memory(Actor::Gui).unwrap();
+    let made = s.save_shopping(None, json!({"title": "Synthetic lamp", "status": "waiting", "date": "2026-12-24", "estimate_cents": 2000})).unwrap();
+    let id = made.item["id"].as_str().unwrap();
+    assert_eq!(made.item["status"], "to-buy");
+    assert!(!s.save_shopping(Some(id), json!({"status": "waiting"})).unwrap().changed);
+    let bought = s.save_shopping(Some(id), json!({"status": "bought", "actual_cents": 1850})).unwrap().item;
+    assert_eq!((&bought["date"], &bought["purchase_date"]), (&json!("2026-12-24"), &json!(null)));
+    let dated = s.save_shopping(Some(id), json!({"purchase_date": "2026-12-20"})).unwrap();
+    assert_eq!(dated.item["date"], "2026-12-24");
+    assert!(s.save_shopping(Some(id), json!({"purchase_date": "soon"})).is_err());
+
+    // A pre-v3 `folio` sharing the planner can still write rows the old way.
+    s.conn.execute("INSERT INTO shopping VALUES ('s-legacy', ?1)", [json!({"id":"s-legacy","title":"Old row","status":"waiting","estimate_cents":500,"actual_cents":null,"link":null,"note":null,"date":null}).to_string()]).unwrap();
+    let state = s.shopping_state().unwrap();
+    let old = state["items"].as_array().unwrap().iter().find(|i| i["id"] == "s-legacy").unwrap();
+    assert_eq!((&old["status"], old.get("category_id")), (&json!("to-buy"), Some(&json!(null))));
+    assert_eq!(state["totals"]["remaining_cents"], 500);
+    assert_eq!(state["totals"]["spent_cents"], 1850);
+}

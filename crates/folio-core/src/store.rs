@@ -152,6 +152,29 @@ fn clean_notes(s: &str) -> Result<Option<String>> {
     Ok(if t.is_empty() { None } else { Some(t) })
 }
 
+/// Accent names the app has colors for, in the order new categories pick them up.
+pub const SHOPPING_COLORS: &[&str] = &["amber", "teal", "periwinkle", "rose", "moss", "copper", "plum", "sky"];
+
+/// A shopping item as logged before v3, read with today's statuses.
+fn upgraded_shopping(mut item: Value) -> Value {
+    if item["status"] == "waiting" {
+        item["status"] = json!("to-buy");
+    }
+    item
+}
+
+/// A stored shopping item with every current field. A pre-v3 `folio` sharing this planner can
+/// still write Waiting, or items without a category; neither may drop out of view.
+fn current_shopping(item: Value) -> Value {
+    let mut item = upgraded_shopping(item);
+    for field in ["category_id", "purchase_date"] {
+        if item.get(field).is_none() {
+            item[field] = Value::Null;
+        }
+    }
+    item
+}
+
 impl Store {
     pub fn open_default(actor: Actor) -> Result<Store> {
         Ok(Store { conn: db::open_default()?, actor })
@@ -382,7 +405,7 @@ impl Store {
     pub fn shopping(&self) -> Result<Vec<Value>> {
         let mut stmt = self.conn.prepare("SELECT data FROM shopping ORDER BY id")?;
         let rows = stmt.query_map([], |r| r.get::<_,String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().map(|s| serde_json::from_str(&s).unwrap()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().map(|s| current_shopping(serde_json::from_str(&s).unwrap())).collect())
     }
     pub fn save_shopping(&mut self, id: Option<&str>, patch: Value) -> Result<WriteResult<Value>> {
         let actor = self.actor;
@@ -391,22 +414,25 @@ impl Store {
         let id = id.map(str::to_owned).unwrap_or_else(|| crate::ids::new_id('s'));
         let before = Self::shopping_snapshot(&tx,&id)?;
         if updating && before.is_none() {return Err(FolioError::NotFound(id));}
-        let mut item = before.clone().unwrap_or(json!({"id":id,"title":"","status":"to-buy","estimate_cents":null,"actual_cents":null,"link":null,"note":null,"date":null}));
+        let mut item = before.clone().unwrap_or(json!({"id":id,"title":"","status":"to-buy","category_id":null,"estimate_cents":null,"actual_cents":null,"link":null,"note":null,"date":null,"purchase_date":null}));
         if !updating && before.is_some() {return Err(FolioError::Conflict("Shopping ID collision; retry".into()));}
         if before.is_none() && patch.get("title").is_none() { return validation("Title required"); }
         for (k,v) in patch.as_object().ok_or_else(|| FolioError::Validation("Expected object".into()))? {
             match k.as_str() {
                 "title" => { clean_title(v.as_str().unwrap_or(""))?; }
+                // Waiting is now part of To Buy; older scripts may still send it.
                 "status" => if !matches!(v.as_str(),Some("to-buy"|"waiting"|"bought")) {return validation("Invalid status");},
+                "category_id" => if !v.is_null() && Self::category_row(&tx,v.as_str().unwrap_or(""))?.is_none() {return Err(FolioError::NotFound(format!("no shopping category {v}")));},
                 "estimate_cents"|"actual_cents" => if !v.is_null() && !v.as_i64().is_some_and(|n| (0..=100000000000).contains(&n)) {return validation("Price must be nonnegative integer cents");},
-                "date" => if !v.is_null() {let date=time::parse_date(v.as_str().unwrap_or(""))?; if !(2000..=2100).contains(&chrono::Datelike::year(&date)){return validation("Date must be between 2000 and 2100");}},
+                "date"|"purchase_date" => if !v.is_null() {let date=time::parse_date(v.as_str().unwrap_or(""))?; if !(2000..=2100).contains(&chrono::Datelike::year(&date)){return validation("Date must be between 2000 and 2100");}},
                 "note" => if !v.is_null() && v.as_str().is_none() {return validation("Invalid note");},
                 "link" => if !v.is_null() && !v.as_str().is_some_and(|s| (s.starts_with("https://") || s.starts_with("http://")) && !s.chars().any(|c| c.is_whitespace() || c.is_control())) {return validation("Use an HTTP or HTTPS link");},
                 _ => return validation("Unknown shopping field"),
             }
             item[k] = match k.as_str() {
                 "title" => json!(clean_title(v.as_str().unwrap_or(""))?),
-                "date" if !v.is_null() => json!(time::parse_date(v.as_str().unwrap_or(""))?.to_string()),
+                "status" if v=="waiting" => json!("to-buy"),
+                "date"|"purchase_date" if !v.is_null() => json!(time::parse_date(v.as_str().unwrap_or(""))?.to_string()),
                 _ => v.clone(),
             };
         }
@@ -418,8 +444,123 @@ impl Store {
     }
     fn shopping_snapshot(conn:&Connection,id:&str)->Result<Option<Value>> {
         let s: Option<String> = conn.query_row("SELECT data FROM shopping WHERE id=?1",[id],|r|r.get(0)).optional()?;
-        Ok(s.map(|s|serde_json::from_str(&s).unwrap()))
+        Ok(s.map(|s|current_shopping(serde_json::from_str(&s).unwrap())))
     }
+    /// Everything the Shopping view shows, read from one snapshot so a block never disagrees with its button.
+    pub fn shopping_state(&self) -> Result<Value> {
+        let tx = self.conn.unchecked_transaction()?;
+        let state = json!({"items": self.shopping()?, "categories": self.shopping_categories()?, "totals": self.shopping_totals()?});
+        drop(tx);
+        Ok(state)
+    }
+
+    // Categories. `id` is permanent; name and color are free to change. Uncategorized isn't a
+    // row: it's simply a null `category_id`.
+
+    fn category_row(conn: &Connection, id: &str) -> Result<Option<Value>> {
+        Ok(conn
+            .query_row("SELECT id, name, color, position FROM shopping_categories WHERE id = ?1", [id], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "color": r.get::<_, String>(2)?, "position": r.get::<_, i64>(3)?}))
+            })
+            .optional()?)
+    }
+
+    pub fn shopping_categories(&self) -> Result<Vec<Value>> {
+        let ids: Vec<String> = self.conn.prepare("SELECT id FROM shopping_categories ORDER BY position, id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids.iter().map(|id| Self::category_row(&self.conn, id)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+
+    /// Find a category by id, or by name in any letter case.
+    pub fn resolve_shopping_category(&self, s: &str) -> Result<String> {
+        let all = self.shopping_categories()?;
+        let want = s.trim().to_lowercase();
+        all.iter()
+            .find(|c| c["id"] == s.trim())
+            .or_else(|| all.iter().find(|c| c["name"].as_str().unwrap_or("").to_lowercase() == want))
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .ok_or_else(|| FolioError::NotFound(format!("no shopping category {s:?} (see `folio shopping category list`)")))
+    }
+
+    /// Create (`id` None) or edit a category. `None` leaves that part alone.
+    pub fn save_shopping_category(&mut self, id: Option<&str>, name: Option<&str>, color: Option<&str>) -> Result<WriteResult<Value>> {
+        let actor = self.actor;
+        let now = self.now_s();
+        let tx = self.begin()?;
+        let before = match id {
+            Some(id) => Some(Self::category_row(&tx, id)?.ok_or_else(|| FolioError::NotFound(format!("no shopping category {id:?}")))?),
+            None => None,
+        };
+        let name = match (name, &before) {
+            (Some(n), _) => clean_text(&n.replace('\n', " "), 40, "category name")?,
+            (None, Some(b)) => b["name"].as_str().unwrap_or("").to_string(),
+            (None, None) => String::new(),
+        };
+        if name.is_empty() {
+            return validation("category name can't be empty");
+        }
+        if ["uncategorized", "none"].contains(&name.to_lowercase().as_str()) {
+            return validation(format!("{name:?} is reserved for items without a category"));
+        }
+        let id = before.as_ref().map_or_else(|| crate::ids::new_id('k'), |b| b["id"].as_str().unwrap().to_string());
+        let (mut used, mut position) = (Vec::new(), 0);
+        {
+            let mut stmt = tx.prepare("SELECT id, name, color, position FROM shopping_categories")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (other, other_name): (String, String) = (r.get(0)?, r.get(1)?);
+                if other != id && other_name.to_lowercase() == name.to_lowercase() {
+                    return Err(FolioError::Conflict(format!("there is already a category called {other_name:?}")));
+                }
+                used.push(r.get::<_, String>(2)?);
+                position = position.max(r.get::<_, i64>(3)? + 1);
+            }
+        }
+        let color = match (color, &before) {
+            (Some(c), _) if SHOPPING_COLORS.contains(&c) => c.to_string(),
+            (Some(_), _) => return validation(format!("color must be one of: {}", SHOPPING_COLORS.join(", "))),
+            (None, Some(b)) => b["color"].as_str().unwrap_or("").to_string(),
+            (None, None) => SHOPPING_COLORS.iter().find(|c| !used.iter().any(|u| u == *c)).unwrap_or(&SHOPPING_COLORS[0]).to_string(),
+        };
+        tx.execute(
+            "INSERT INTO shopping_categories (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color",
+            params![id, name, color, position, now],
+        )?;
+        let after = Self::category_row(&tx, &id)?.unwrap();
+        if before.as_ref() == Some(&after) {
+            return Ok(WriteResult { changed: false, change_id: None, item: after });
+        }
+        let verb = if before.is_some() { "Edited" } else { "Added" };
+        let cid = Self::log(&tx, actor, "shopping.category", Some(&id), None, &format!("{verb} shopping category: {name}"), before.as_ref(), Some(&after))?;
+        tx.commit()?;
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: after })
+    }
+
+    fn undo_shopping_category(tx: &Connection, id: &str, before: Option<Value>, after: Option<Value>) -> Result<(Option<Value>, Option<Value>)> {
+        let current = Self::category_row(tx, id)?;
+        if current != after {
+            return Err(FolioError::Conflict("Shopping category changed; undo refused".into()));
+        }
+        match &before {
+            Some(b) => {
+                let name = b["name"].as_str().unwrap_or("");
+                let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM shopping_categories WHERE id <> ?1 AND name = ?2)", [id, name], |r| r.get(0))?;
+                if taken {
+                    return Err(FolioError::Conflict(format!("another category is now called {name:?}; undo refused")));
+                }
+                tx.execute("UPDATE shopping_categories SET name = ?2, color = ?3 WHERE id = ?1", params![id, name, b["color"].as_str()])?;
+            }
+            None => {
+                let used: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM shopping WHERE json_extract(data, '$.category_id') = ?1)", [id], |r| r.get(0))?;
+                if used {
+                    return Err(FolioError::Conflict("Shopping category has items; move them first".into()));
+                }
+                tx.execute("DELETE FROM shopping_categories WHERE id = ?1", [id])?;
+            }
+        }
+        Ok((current, before))
+    }
+
     pub fn shopping_totals(&self)->Result<Value>{
         let(mut remaining,mut spent,mut remaining_unpriced,mut spent_unpriced)=(0i64,0i64,0,0);
         for i in self.shopping()? {
@@ -921,14 +1062,35 @@ impl Store {
         if action == "shopping.save" {
             let id=item_id.ok_or_else(|| FolioError::Validation("Missing ID".into()))?;
             let current=Self::shopping_snapshot(&tx,&id)?;
-            let expected=after.and_then(|s|serde_json::from_str::<Value>(&s).ok());
-            if current!=expected {return validation("Shopping item changed; undo refused");}
-            let previous=before.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+            let expected=after.and_then(|s|serde_json::from_str::<Value>(&s).ok()).map(upgraded_shopping);
+            // Entries logged before v3 lack the newer fields, so compare what the entry recorded.
+            let same = match (&current,&expected) {
+                (Some(c),Some(Value::Object(e))) => e.iter().all(|(k,v)|c.get(k)==Some(v)),
+                (c,e) => c.is_none() && e.is_none(),
+            };
+            if !same {return validation("Shopping item changed; undo refused");}
+            let previous=before.and_then(|s|serde_json::from_str::<Value>(&s).ok()).map(|b| {
+                let mut v=current.clone().unwrap_or(json!({}));
+                if let Value::Object(fields)=upgraded_shopping(b) {for (k,x) in fields {v[k]=x;}}
+                v
+            });
+            if let Some(cat)=previous.as_ref().and_then(|p|p["category_id"].as_str()) {
+                if Self::category_row(&tx,cat)?.is_none() {return Err(FolioError::Conflict("that item's category no longer exists; undo refused".into()));}
+            }
             if let Some(v)=&previous {tx.execute("UPDATE shopping SET data=?2 WHERE id=?1",params![id,v.to_string()])?;}else{tx.execute("DELETE FROM shopping WHERE id=?1",[&id])?;}
             let cid=Self::log(&tx,actor,"undo",Some(&id),None,"Undid shopping change",current.as_ref(),previous.as_ref())?;
             tx.execute("UPDATE changes SET undone_by=?2 WHERE id=?1",params![change_id,cid])?;
             tx.commit()?;
             return Ok(WriteResult{changed:true,change_id:Some(cid),item:previous.unwrap_or(json!({"id":id,"deleted":true}))});
+        }
+        if action == "shopping.category" {
+            let id = item_id.ok_or_else(|| FolioError::Validation("Missing ID".into()))?;
+            let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let (current, previous) = Self::undo_shopping_category(&tx, &id, parse(before), parse(after))?;
+            let cid = Self::log(&tx, actor, "undo", Some(&id), None, "Undid shopping category change", current.as_ref(), previous.as_ref())?;
+            tx.execute("UPDATE changes SET undone_by=?2 WHERE id=?1", params![change_id, cid])?;
+            tx.commit()?;
+            return Ok(WriteResult { changed: true, change_id: Some(cid), item: previous.unwrap_or(json!({"id": id, "deleted": true})) });
         }
         if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert") {
             return validation(format!("{action} changes can't be undone"));
@@ -965,7 +1127,7 @@ impl Store {
             id: r.get(0)?,
             at: r.get(1)?,
             actor: r.get(2)?,
-            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert"),
+            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "shopping.category" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert"),
             action,
             item_id: r.get(4)?,
             semester_id: r.get(5)?,

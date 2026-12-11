@@ -174,7 +174,7 @@ export type ImportOutcome = {
 export type Change = {
   id: number;
   at: string;
-  actor: "gui" | "cli" | "import";
+  actor: "gui" | "cli" | "import" | "upgrade";
   action: string;
   item_id: string | null;
   semester_id: string | null;
@@ -226,15 +226,20 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
-export type Shopping = {id:string; title:string; status:string; estimate_cents:number|null; actual_cents:number|null; link:string|null; note:string|null; date:string|null};
+export type Shopping = {id:string; title:string; status:"to-buy"|"bought"; category_id:string|null; estimate_cents:number|null; actual_cents:number|null; link:string|null; note:string|null; date:string|null; purchase_date:string|null};
+export type ShoppingCategory = {id:string; name:string; color:string; position:number};
+export type ShoppingTotals = {remaining_cents:number; spent_cents:number; remaining_unpriced:number; spent_unpriced:number};
+export type ShoppingState = {items:Shopping[]; categories:ShoppingCategory[]; totals:ShoppingTotals};
+export const SHOPPING_COLORS = ["amber", "teal", "periwinkle", "rose", "moss", "copper", "plum", "sky"] as const;
 export type DeletePreview = {id:string; name:string; records:Record<string,number>; safe:boolean; other_active:boolean; revision:number};
 export const api = {
   archiveSemester: (id:string,archived:boolean)=>invoke<void>("archive_semester",{id,archived}),
   previewDelete: (id:string)=>invoke<DeletePreview>("preview_delete_semester",{id}),
   deleteSemester: (id:string,preview:DeletePreview)=>invoke<void>("delete_semester",{id,preview}),
   openShoppingLink:(id:string)=>invoke<void>("open_shopping_link",{id}),
-  shopping: ()=>invoke<Shopping[]>("shopping"),
-  shoppingTotals: ()=>invoke<{remaining_cents:number;spent_cents:number;remaining_unpriced:number;spent_unpriced:number}>("shopping_totals"),
+  shoppingState: ()=>invoke<ShoppingState>("shopping_state"),
+  createShoppingCategory: (name:string,color:string)=>invoke<WriteResult<ShoppingCategory>>("create_shopping_category",{name,color}),
+  updateShoppingCategory: (id:string,patch:{name?:string;color?:string})=>invoke<WriteResult<ShoppingCategory>>("update_shopping_category",{id,patch}),
   saveShopping: (id:string|null,patch:Partial<Shopping>)=>invoke<WriteResult<Shopping>>("save_shopping",{id,patch}),
 
   appState: () => invoke<Boot>("app_state"),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CLI contract test for the Folio CLI. Runs on the host against the built binary with a
+# CLI contract test for the Rook bridge. Runs on the host against the built binary with a
 # throwaway data dir and a fixed clock (Wed 20 Jan 2027, 09:00 Central). Synthetic data only.
 #   scripts/cli-test.sh            (uses target/release/folio)
 set -u

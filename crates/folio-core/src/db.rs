@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
+use serde_json::{json, Value};
 
-use crate::error::Result;
+use crate::error::{FolioError, Result};
 use crate::time;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Directory holding `folio.db`. `FOLIO_DATA_DIR` overrides it (tests, alternate profiles);
 /// otherwise `$XDG_DATA_HOME/folio`, i.e. `~/.local/share/folio` on Fedora. The desktop app and
@@ -42,8 +43,35 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     configure(&conn)?;
+    back_up_before_v3(&conn, path)?;
     migrate(&conn)?;
     Ok(conn)
+}
+
+/// v3 rewrites existing shopping rows, so keep one untouched copy of the planner beside it.
+fn back_up_before_v3(conn: &Connection, path: &Path) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let backup = path.with_file_name("folio.before-v3.db");
+    if !(1..3).contains(&version) || backup.exists() {
+        return Ok(());
+    }
+    // Write under a private name first: a half-written copy must never pass for a good one, and
+    // the app and the CLI may both get here at once.
+    let partial = path.with_file_name(format!("folio.before-v3.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&partial);
+    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600))?;
+    }
+    // Linking (unlike renaming) never replaces a copy the other process finished first.
+    let linked = std::fs::hard_link(&partial, &backup);
+    std::fs::remove_file(&partial)?;
+    match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn open_in_memory() -> Result<Connection> {
@@ -187,7 +215,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?;
         }
         }
-        conn.execute_batch("ALTER TABLE semesters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; CREATE TABLE shopping (id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+        if version < 2 {
+            conn.execute_batch("ALTER TABLE semesters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; CREATE TABLE shopping (id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+        }
+        shopping_v3(conn)?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
     })();
@@ -201,4 +232,54 @@ fn migrate(conn: &Connection) -> Result<()> {
             Err(e)
         }
     }
+}
+
+/// v3: shopping categories, a purchase date of its own, and no more Waiting.
+///
+/// Items keep their id and every field. Waiting items become To Buy and are logged, so the change
+/// history still says which ones they were. `purchase_date` starts empty even when an item has a
+/// date: v2 never recorded whether that date was planned or bought.
+fn shopping_v3(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE shopping_categories (
+             id         TEXT PRIMARY KEY,               -- never changes, whatever the name becomes
+             name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             color      TEXT NOT NULL,
+             position   INTEGER NOT NULL,
+             created_at TEXT NOT NULL
+         );",
+    )?;
+    let now = time::fmt_ts(chrono::Utc::now());
+    for (pos, (id, name, color)) in [("k-car", "Car", "amber"), ("k-training", "Training", "teal"), ("k-tech", "Tech", "periwinkle")].iter().enumerate() {
+        conn.execute(
+            "INSERT INTO shopping_categories (id, name, color, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, color, pos as i64, now],
+        )?;
+    }
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, data FROM shopping")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for (id, text) in rows {
+        let before: Value = serde_json::from_str(&text).map_err(|e| FolioError::Other(format!("shopping item {id} is unreadable: {e}")))?;
+        let mut item = before.clone();
+        for field in ["category_id", "purchase_date"] {
+            if item.get(field).is_none() {
+                item[field] = Value::Null;
+            }
+        }
+        let waiting = item["status"] == "waiting";
+        if waiting {
+            item["status"] = json!("to-buy");
+        }
+        conn.execute("UPDATE shopping SET data = ?2 WHERE id = ?1", params![id, item.to_string()])?;
+        if waiting {
+            conn.execute(
+                "INSERT INTO changes (at, actor, action, item_id, summary, before_json, after_json) VALUES (?1, 'upgrade', 'shopping.migrate', ?2, ?3, ?4, ?5)",
+                params![now, id, format!("Moved from Waiting to To Buy: {}", item["title"].as_str().unwrap_or("")), before.to_string(), item.to_string()],
+            )?;
+        }
+    }
+    Ok(())
 }

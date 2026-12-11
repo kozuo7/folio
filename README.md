@@ -14,12 +14,12 @@ I built Folio because I wanted to see what was due without bouncing between Canv
 
 - **One agenda.** See coursework, class events, and personal appointments together. Personal appointments stay visible when you switch terms and never count as overdue homework.
 - **Canvas imports you can review.** Preview a calendar export before applying it. Reimporting updates moved deadlines without wiping your completion history.
-- **A separate shopping list.** Keep To buy, Waiting, and Bought items apart. Estimated remaining and actual spending are totaled separately, and only dated items appear in the agenda.
+- **A separate shopping list.** Keep one To Buy list and a separate Bought history. Switch between List and animated category groups, read notes without opening the editor, and track estimates separately from actual spending.
 - **Quiet settings.** Change the theme, manage semesters, or find advanced tools when you need them. Archive finished semesters; delete empty ones after a preview.
 
 | Shopping | Settings |
 | :---: | :---: |
-| [![Shopping list with demo data](docs/media/shopping.png)](docs/media/shopping.png) | [![Compact preferences panel](docs/media/settings.png)](docs/media/settings.png) |
+| [![Grouped Shopping view with sample categories](docs/media/shopping.png)](docs/media/shopping.png) | [![Compact preferences panel](docs/media/settings.png)](docs/media/settings.png) |
 
 <sub>All screenshots use synthetic data. <a href="docs/media/calendar.png">See the weekly calendar.</a></sub>
 
@@ -50,11 +50,17 @@ For an RPM build, replace `--no-bundle` with `--bundles rpm`. No prebuilt packag
 ```bash
 ./target/release/folio overview --json
 ./target/release/folio appointment create --title "Study group" --date 2027-01-22 --time 14:00
-./target/release/folio shopping add "Notebook" --dry-run
+./target/release/folio shopping category list --json
+./target/release/folio shopping add "Spare USB-C cable" --category Tech --dry-run
+./target/release/folio shopping category assign <item-id> Tech --json
 ./target/release/folio shopping totals --json
 ```
 
 The Tauri/React desktop and Rust CLI share one local SQLite database. Supported CLI writes appear in the open app automatically and can be undone. An assistant can use the same CLI with authorized shell access, but Folio doesn’t embed a chatbot, require an API key, or send planner data to a service.
+
+## Upgrading an existing planner
+
+On first open, the app or CLI upgrades the planner to schema 3. Even a CLI dry run opens the database and can trigger this upgrade, so use a temporary profile to try it. Folio saves a pre-upgrade copy as `folio.before-v3.db`. Waiting entries move to To Buy; amounts, notes, links, and existing dates stay intact. Old dates are not assumed to be purchase dates. Use the same build for the desktop app and CLI after upgrading.
 
 ## Scope and testing
 
