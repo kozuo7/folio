@@ -1,9 +1,20 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage, ITEM_TYPES, type Course, type Item } from "../api";
-import { longDate, relativeDay, time12, TYPE_LABEL, untilInstant } from "../lib/format";
+import { PLANNER_TZ, longDate, relativeDay, time12, TYPE_LABEL, untilInstant } from "../lib/format";
 import { useApp } from "../state";
 import { CourseTag, statusText } from "./Agenda";
 import { IconClose } from "./Icons";
+
+const recordedTime = (at: string) => new Date(at).toLocaleString("en-US", {
+  timeZone: PLANNER_TZ, month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+});
+
+function timing(seconds: number | null) {
+  if (seconds === null) return "";
+  if (seconds === 0) return " · on time";
+  const minutes = Math.floor(Math.abs(seconds) / 60);
+  return ` · ${minutes || "<1"} min ${seconds < 0 ? "early" : "late"}`;
+}
 
 export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void }) {
   const { boot, toggleItem, openTaskEditor, refresh, toast } = useApp();
@@ -34,7 +45,16 @@ export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void 
     }
   };
 
-  const appointment = item.kind === "event" && item.source === "local";
+  const appointment = item.appointment;
+  async function checkIn() {
+    try {
+      const { change_id } = await api.checkIn(item.id);
+      refresh();
+      if (change_id) toast({ text: "Checked in", undo: async () => { await api.undo(change_id); refresh(); } });
+    } catch (e) {
+      toast({ text: errorMessage(e), tone: "error" });
+    }
+  }
   const done = item.status === "done";
   return (
     <div className="detail" aria-label="Item details">
@@ -55,12 +75,18 @@ export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void 
         <dd>
           <CourseTag item={item} />
         </dd>
-        {item.kind !== "event" && (
+        {(appointment || item.kind !== "event") && (
           <>
             <dt>Status</dt>
             <dd className={item.overdue ? "overdue" : ""}>{statusText(item)}</dd>
           </>
         )}
+        {appointment?.arrived_at && <>
+          <dt>Arrived</dt><dd>{recordedTime(appointment.arrived_at)}{timing(appointment.offset_seconds)}</dd>
+        </>}
+        {appointment && item.completed_at && <>
+          <dt>Finished</dt><dd>{recordedTime(item.completed_at)}</dd>
+        </>}
         {item.location && (
           <>
             <dt>Where</dt>
@@ -76,12 +102,13 @@ export function ItemDetail({ item, onClose }: { item: Item; onClose: () => void 
         <dd className="num muted">{item.id}</dd>
       </dl>
 
-      {appointment && <div className="detail-actions"><button className="btn ghost" onClick={() => openTaskEditor(item)}>Edit</button></div>}
-      {item.kind !== "event" && (
+      {(appointment || item.kind !== "event") && (
         <div className="detail-actions">
           <button className={"btn" + (done ? "" : " primary")} onClick={() => toggleItem(item)} data-testid="detail-toggle">
             {done ? "Reopen" : "Mark done"}
           </button>
+          {appointment?.state === "scheduled" && <button className="btn" onClick={checkIn}>Check in</button>}
+          {appointment && <button className="btn ghost" data-testid="edit-appointment" onClick={() => openTaskEditor(item)}>Edit</button>}
           {item.kind === "task" && (
             <>
               <button className="btn ghost" onClick={() => openTaskEditor(item)}>

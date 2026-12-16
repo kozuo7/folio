@@ -93,6 +93,11 @@ fn week(state: State<AppState>, semester: Option<String>, anchor: Option<String>
 }
 
 #[tauri::command]
+fn check_in(state: State<AppState>, id: String) -> R<WriteResult<Item>> {
+    with(&state, |s| s.check_in(&id))
+}
+
+#[tauri::command]
 fn complete_item(state: State<AppState>, id: String) -> R<WriteResult<Item>> {
     with(&state, |s| s.complete(&id))
 }
@@ -242,6 +247,7 @@ fn main() {
             overview,
             list_items,
             week,
+            check_in,
             complete_item,
             reopen_item,
             undo_change,

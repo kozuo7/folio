@@ -37,7 +37,7 @@ pub struct Store {
 
 const ITEM_COLS: &str = "i.id, i.semester_id, i.kind, i.source, i.item_type, i.title, i.course_id, c.name, c.code, c.color,
     i.course_label, i.course_override, i.all_day, i.due_date, i.due_time, i.due_at, i.ends_at, i.location, i.notes,
-    i.status, i.completed_at, i.missing_since, i.created_at, i.updated_at";
+    i.status, i.completed_at, i.missing_since, i.created_at, i.updated_at, i.arrived_at";
 
 const WORK_KINDS: &[&str] = &["assignment", "task"];
 
@@ -52,13 +52,26 @@ fn row_to_item(r: &Row, now: &str) -> rusqlite::Result<Item> {
     let due_at: String = r.get(15)?;
     let item_type: Option<String> = r.get(4)?;
     let missing: Option<String> = r.get(21)?;
+    let source: String = r.get(3)?;
+    let arrived_at: Option<String> = r.get(24)?;
+    let appointment = (kind == "event" && source == "local").then(|| {
+        let offset_seconds = arrived_at.as_deref().and_then(|at| {
+            Some((time::parse_ts(at).ok()? - time::parse_ts(&due_at).ok()?).num_seconds())
+        });
+        Attendance {
+            state: if status == "done" { "done" } else if arrived_at.is_some() { "attending" } else { "scheduled" },
+            arrived_at,
+            offset_seconds,
+        }
+    });
     Ok(Item {
         id: r.get(0)?,
         semester_id: r.get(1)?,
         overdue: kind != "event" && status == "open" && due_at.as_str() < now,
         type_unclear: item_type.is_none() && kind != "event",
         kind,
-        source: r.get(3)?,
+        source,
+        appointment,
         item_type,
         title: r.get(5)?,
         course,
@@ -82,7 +95,7 @@ fn row_to_item(r: &Row, now: &str) -> rusqlite::Result<Item> {
 /// Columns a change-log snapshot captures and an undo restores.
 const SNAP_COLS: &[&str] = &[
     "status", "completed_at", "title", "due_date", "due_time", "all_day", "due_at", "course_id", "course_override",
-    "notes", "item_type", "type_override", "deleted_at", "kind", "location",
+    "notes", "item_type", "type_override", "deleted_at", "kind", "location", "arrived_at",
 ];
 
 fn snapshot(tx: &Connection, id: &str) -> Result<Value> {
@@ -167,10 +180,13 @@ fn upgraded_shopping(mut item: Value) -> Value {
 /// still write Waiting, or items without a category; neither may drop out of view.
 fn current_shopping(item: Value) -> Value {
     let mut item = upgraded_shopping(item);
-    for field in ["category_id", "purchase_date"] {
+    for field in ["category_id", "purchase_date", "section", "alternative"] {
         if item.get(field).is_none() {
             item[field] = Value::Null;
         }
+    }
+    if item.get("upgraded").is_none() {
+        item["upgraded"] = json!(false);
     }
     item
 }
@@ -414,12 +430,44 @@ impl Store {
         let id = id.map(str::to_owned).unwrap_or_else(|| crate::ids::new_id('s'));
         let before = Self::shopping_snapshot(&tx,&id)?;
         if updating && before.is_none() {return Err(FolioError::NotFound(id));}
-        let mut item = before.clone().unwrap_or(json!({"id":id,"title":"","status":"to-buy","category_id":null,"estimate_cents":null,"actual_cents":null,"link":null,"note":null,"date":null,"purchase_date":null}));
+        let mut item = before.clone().unwrap_or_else(|| current_shopping(json!({"id":id,"title":"","status":"to-buy","category_id":null,"estimate_cents":null,"actual_cents":null,"link":null,"note":null,"date":null,"purchase_date":null})));
         if !updating && before.is_some() {return Err(FolioError::Conflict("Shopping ID collision; retry".into()));}
         if before.is_none() && patch.get("title").is_none() { return validation("Title required"); }
         for (k,v) in patch.as_object().ok_or_else(|| FolioError::Validation("Expected object".into()))? {
             match k.as_str() {
                 "title" => { clean_title(v.as_str().unwrap_or(""))?; }
+                "section" => {
+                    if !v.is_null() {
+                        let name = v.as_str().unwrap_or("");
+                        if name.trim().is_empty() || name.chars().any(char::is_control) || name.trim().chars().count() > 60 {
+                            return validation("Use a section name of 1–60 printable characters");
+                        }
+                    }
+                }
+                "alternative" => {
+                    if !v.is_null() {
+                        if !v["estimate_cents"].as_i64().is_some_and(|n| (0..=100000000000).contains(&n)) {
+                            return validation("An alternative needs an estimate in integer cents");
+                        }
+                    }
+                }
+                "upgraded" => {
+                    if !v.is_boolean() || patch.as_object().unwrap().len() != 1 {
+                        return validation("Choose a version separately from edits");
+                    }
+                    if item["upgraded"] != *v {
+                        if item["alternative"].is_null() || item["status"] != "to-buy" {
+                            return validation("Choose a version of an open item with an alternative");
+                        }
+                        // One stable shopping row owns both choices. All readers see only the
+                        // selected title and price, and a retry always chooses the same version.
+                        for key in ["title", "estimate_cents", "link"] {
+                            let selected = item[key].take();
+                            item[key] = item["alternative"][key].take();
+                            item["alternative"][key] = selected;
+                        }
+                    }
+                }
                 // Waiting is now part of To Buy; older scripts may still send it.
                 "status" => if !matches!(v.as_str(),Some("to-buy"|"waiting"|"bought")) {return validation("Invalid status");},
                 "category_id" => if !v.is_null() && Self::category_row(&tx,v.as_str().unwrap_or(""))?.is_none() {return Err(FolioError::NotFound(format!("no shopping category {v}")));},
@@ -430,12 +478,19 @@ impl Store {
                 _ => return validation("Unknown shopping field"),
             }
             item[k] = match k.as_str() {
+                "section" if !v.is_null() => json!(v.as_str().unwrap().trim()),
+                "alternative" if !v.is_null() => json!({
+                    "title": clean_title(v["title"].as_str().unwrap_or(""))?,
+                    "estimate_cents": v["estimate_cents"],
+                    "link": item["alternative"]["link"],
+                }),
                 "title" => json!(clean_title(v.as_str().unwrap_or(""))?),
                 "status" if v=="waiting" => json!("to-buy"),
                 "date"|"purchase_date" if !v.is_null() => json!(time::parse_date(v.as_str().unwrap_or(""))?.to_string()),
                 _ => v.clone(),
             };
         }
+        if item["alternative"].is_null() { item["upgraded"] = json!(false); }
         if before.as_ref()==Some(&item) {return Ok(WriteResult{changed:false,change_id:None,item});}
         tx.execute("INSERT INTO shopping(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![id,item.to_string()])?;
         let cid=Self::log(&tx,actor,"shopping.save",Some(&id),None,&format!("{} shopping: {}", if updating {"Updated"} else {"Added"},item["title"].as_str().unwrap_or("")),before.as_ref(),Some(&item))?;
@@ -810,37 +865,54 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn set_status(&mut self, id: &str, done: bool) -> Result<WriteResult<Item>> {
-        let item = self.item(id)?;
-        if item.kind == "event" {
-            return validation("calendar events can't be completed; only assignments and tasks have a status");
-        }
-        let target = if done { "done" } else { "open" };
-        if item.status == target {
-            return Ok(WriteResult { changed: false, change_id: None, item });
-        }
+    // Read and decide under the same write lock, including for two simultaneous check-ins.
+    fn transition(&mut self, id: &str, done: Option<bool>, appointment_only: bool) -> Result<WriteResult<Item>> {
+        let id = id.trim();
         let actor = self.actor;
         let now = self.now_s();
         let tx = self.begin()?;
-        let before = snapshot(&tx, &item.id)?;
-        tx.execute(
-            "UPDATE items SET status = ?2, completed_at = ?3, updated_at = ?4 WHERE id = ?1",
-            params![item.id, target, if done { Some(now.clone()) } else { None }, now],
-        )?;
-        let after = snapshot(&tx, &item.id)?;
-        let summary = if done { format!("Marked done: {}", item.title) } else { format!("Reopened: {}", item.title) };
-        let cid = Self::log(&tx, actor, if done { "complete" } else { "reopen" }, Some(&item.id), Some(&item.semester_id), &summary, Some(&before), Some(&after))?;
+        let item = tx.query_row(&format!("SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id WHERE i.id = ?1 AND i.deleted_at IS NULL"), [id], |r| row_to_item(r, &now)).optional()?
+            .ok_or_else(|| FolioError::NotFound(id.into()))?;
+        if (appointment_only || item.kind == "event") && item.appointment.is_none() {
+            return validation("not a personal appointment");
+        }
+        let before = snapshot(&tx, id)?;
+        let (action, verb) = if let Some(done) = done {
+            let target = if done { "done" } else { "open" };
+            if item.status == target {
+                return Ok(WriteResult { changed: false, change_id: None, item });
+            }
+            tx.execute("UPDATE items SET status = ?2, completed_at = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, target, done.then_some(&now), now])?;
+            if done { ("complete", "Marked done") } else { ("reopen", "Reopened") }
+        } else {
+            if item.status == "done" { return validation("reopen this appointment before checking in"); }
+            if before["arrived_at"].is_string() {
+                return Ok(WriteResult { changed: false, change_id: None, item });
+            }
+            tx.execute("UPDATE items SET arrived_at = ?2, updated_at = ?2 WHERE id = ?1", params![id, now])?;
+            ("appointment.check-in", "Checked in")
+        };
+        let after = snapshot(&tx, id)?;
+        let cid = Self::log(&tx, actor, action, Some(id), Some(&item.semester_id), &format!("{verb}: {}", item.title), Some(&before), Some(&after))?;
         tx.commit()?;
-        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(&item.id)? })
+        Ok(WriteResult { changed: true, change_id: Some(cid), item: self.item(id)? })
     }
 
-    /// Mark done locally. This is a planner status, not a Canvas submission.
+    pub fn check_in(&mut self, id: &str) -> Result<WriteResult<Item>> {
+        self.transition(id, None, true)
+    }
+
+    pub fn appointment_status(&mut self, id: &str, done: bool) -> Result<WriteResult<Item>> {
+        self.transition(id, Some(done), true)
+    }
+
     pub fn complete(&mut self, id: &str) -> Result<WriteResult<Item>> {
-        self.set_status(id, true)
+        self.transition(id, Some(true), false)
     }
 
     pub fn reopen(&mut self, id: &str) -> Result<WriteResult<Item>> {
-        self.set_status(id, false)
+        self.transition(id, Some(false), false)
     }
 
     fn due_fields(&self, date: &str, time_s: Option<&str>) -> Result<(String, Option<String>, bool, String)> {
@@ -929,6 +1001,7 @@ impl Store {
 
     /// Explicitly convert one verified, open, timed, course-free local task, preserving its ID and data.
     pub fn convert_appointment(&mut self, id: &str) -> Result<WriteResult<Item>> {
+        let id = id.trim();
         let actor = self.actor;
         let now = self.now_s();
         let tx = self.begin()?;
@@ -1092,13 +1165,14 @@ impl Store {
             tx.commit()?;
             return Ok(WriteResult { changed: true, change_id: Some(cid), item: previous.unwrap_or(json!({"id": id, "deleted": true})) });
         }
-        if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert") {
+        if !matches!(action.as_str(), "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert" | "appointment.check-in") {
             return validation(format!("{action} changes can't be undone"));
         }
         let item_id = item_id.ok_or_else(|| FolioError::Other("change has no item".into()))?;
         let current = snapshot(&tx, &item_id)?;
         let after_v: Value = serde_json::from_str(after.as_deref().unwrap_or("null")).unwrap_or(Value::Null);
         if after_v.as_object().map_or(true, |m| m.iter().any(|(k, v)| current.get(k) != Some(v)))
+            || (after_v.get("arrived_at").is_none() && current["arrived_at"].is_string())
             || (after_v.get("kind").is_none() && current.get("kind") == Some(&json!("event")) && action.starts_with("task.")) {
             return Err(FolioError::Conflict(format!("item {item_id} changed after #{change_id}; undo would overwrite newer edits")));
         }
@@ -1127,7 +1201,7 @@ impl Store {
             id: r.get(0)?,
             at: r.get(1)?,
             actor: r.get(2)?,
-            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "shopping.category" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert"),
+            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "shopping.category" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert" | "appointment.check-in"),
             action,
             item_id: r.get(4)?,
             semester_id: r.get(5)?,
@@ -1199,7 +1273,7 @@ impl Store {
             if let Some(date) = shop["date"].as_str() {
                 if date >= today.to_string().as_str() && date <= horizon.to_string().as_str() {
                     let (_,_,_,due_at)=self.due_fields(date,None)?;
-                    window.push(Item {id:shop["id"].as_str().unwrap().into(),semester_id:String::new(),kind:"shopping".into(),source:"local".into(),item_type:None,type_unclear:false,title:shop["title"].as_str().unwrap().into(),course:None,course_label:None,course_override:false,all_day:true,due_date:date.into(),due_time:None,due_at,ends_at:None,location:None,notes:None,status:if shop["status"]=="bought" {"done"}else{"open"}.into(),completed_at:None,overdue:false,not_in_latest_import:false,created_at:String::new(),updated_at:String::new()});
+                    window.push(Item {id:shop["id"].as_str().unwrap().into(),semester_id:String::new(),kind:"shopping".into(),source:"local".into(),item_type:None,type_unclear:false,title:shop["title"].as_str().unwrap().into(),course:None,course_label:None,course_override:false,all_day:true,due_date:date.into(),due_time:None,due_at,ends_at:None,location:None,notes:None,status:if shop["status"]=="bought" {"done"}else{"open"}.into(),completed_at:None,appointment:None,overdue:false,not_in_latest_import:false,created_at:String::new(),updated_at:String::new()});
                 }
             }
         }

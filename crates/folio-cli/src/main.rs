@@ -160,6 +160,9 @@ struct ListArgs {
 
 #[derive(Subcommand)]
 enum AppointmentCmd {
+    CheckIn { id: String, #[arg(long)] dry_run: bool },
+    Complete { id: String, #[arg(long)] dry_run: bool },
+    Reopen { id: String, #[arg(long)] dry_run: bool },
     Create {
         #[arg(long)] title: String,
         #[arg(long)] date: String,
@@ -323,9 +326,20 @@ fn human_line(i: &Item) -> String {
     if i.type_unclear {
         flags.push("type unclear");
     }
-    let mark = if i.kind == "event" { if i.source == "local" { "[Personal]" } else { "[Event]" } } else if i.status == "done" { "[x]" } else { "[ ]" };
+    let mut attendance = String::new();
+    let mark = if let Some(a) = &i.appointment {
+        if let (Some(at), Some(delta)) = (&a.arrived_at, a.offset_seconds) {
+            let timing = match delta {
+                0 => "on time".to_owned(),
+                n => format!("{}m {}s {}", n.abs()/60, n.abs()%60, if n < 0 { "early" } else { "late" }),
+            };
+            attendance = format!(" · arrived {at} ({timing})");
+        }
+        if let Some(at) = &i.completed_at { attendance.push_str(&format!(" · finished {at}")); }
+        match a.state { "attending" => "[Currently attending]", "done" => "[x Appointment]", _ => "[Appointment]" }
+    } else if i.kind == "event" { "[Event]" } else if i.status == "done" { "[x]" } else { "[ ]" };
     let flags = if flags.is_empty() { String::new() } else { format!("  ({})", flags.join(", ")) };
-    format!("{mark} {:<9} {:<20} {:<10} {}{}", i.id, fmt_due(i), course, i.title, flags)
+    format!("{mark} {:<9} {:<20} {:<10} {}{}", i.id, fmt_due(i), course, i.title, flags + &attendance)
 }
 
 fn write_out(json: bool, dry_run: bool, result: Value, human: String, note: Option<&str>) {
@@ -355,7 +369,7 @@ fn target(store: &Store, dry_run: bool) -> Result<Option<Store>> {
 fn run(cli: Cli) -> Result<()> {
     let json = cli.json;
     if let Cmd::Where = cli.cmd {
-        let v = json!({ "data_dir": db::data_dir(), "db_path": db::db_path(), "exists": db::db_path().exists() });
+        let v = json!({ "schema_version": db::SCHEMA_VERSION, "data_dir": db::data_dir(), "db_path": db::db_path(), "exists": db::db_path().exists() });
         if json { print_json(&v) } else { println!("{}", db::db_path().display()) }
         return Ok(());
     }
@@ -596,6 +610,18 @@ fn run(cli: Cli) -> Result<()> {
                     }
                     let mut copy = target(&store, dry_run)?;
                     (copy.as_mut().unwrap_or(&mut store).update_item(&id, ItemPatch { title, due_date: date, due_time: time, location, notes, ..Default::default() })?, dry_run)
+                }
+                AppointmentCmd::CheckIn { id, dry_run } => {
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).check_in(&id)?, dry_run)
+                }
+                AppointmentCmd::Complete { id, dry_run } => {
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).appointment_status(&id, true)?, dry_run)
+                }
+                AppointmentCmd::Reopen { id, dry_run } => {
+                    let mut copy = target(&store, dry_run)?;
+                    (copy.as_mut().unwrap_or(&mut store).appointment_status(&id, false)?, dry_run)
                 }
                 AppointmentCmd::Convert { id, dry_run } => {
                     let mut copy = target(&store, dry_run)?;

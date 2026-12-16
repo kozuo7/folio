@@ -10,6 +10,12 @@
 
 I built Folio because I wanted to see what was due without bouncing between Canvas and my calendar. An assignment, office hours, and an appointment belong in the same view, but they shouldn’t all behave like homework.
 
+## New in 0.1.1
+
+- **Shopping drill-down.** Open a category to see collapsible sections. Rows animate into place and back, with reduced-motion support. Wider windows use side-by-side columns; compact windows stack them.
+- **Upgrade Picks.** Link a standard item and an alternative so only the selected option counts in the estimate. Existing shopping lists aren’t reorganized automatically.
+- **Appointment check-in.** Record arrival, see how early or late you were, and manually complete or reopen personal appointments from the app or CLI. Imported class events are unchanged.
+
 ## What Folio does
 
 - **One agenda.** See coursework, class events, and personal appointments together. Personal appointments stay visible when you switch terms and never count as overdue homework.
@@ -52,6 +58,8 @@ export FOLIO_DATA_DIR="$(mktemp -d)"
 ./target/release/folio-desktop
 ```
 
+For a populated, disposable demo after building both binaries, run `python3 scripts/folio-preview.py`.
+
 For an RPM build, replace `--no-bundle` with `--bundles rpm`. No prebuilt package is published here.
 
 ## Use it from the terminal
@@ -62,6 +70,9 @@ For an RPM build, replace `--no-bundle` with `--bundles rpm`. No prebuilt packag
 ./target/release/folio shopping category list --json
 ./target/release/folio shopping add "Spare USB-C cable" --category Tech --dry-run
 ./target/release/folio shopping category assign <item-id> Tech --json
+./target/release/folio shopping update <item-id> '{"section":"Equipment"}' --dry-run
+./target/release/folio appointment check-in <id> --dry-run
+./target/release/folio appointment complete <id> --dry-run
 ./target/release/folio shopping totals --json
 ```
 
@@ -69,7 +80,7 @@ The Tauri/React desktop and Rust CLI share one local SQLite database. Supported 
 
 ## Upgrading an existing planner
 
-On first open, the app or CLI upgrades the planner to schema 3. Even a CLI dry run opens the database and can trigger this upgrade, so use a temporary profile to try it. Folio saves a pre-upgrade copy as `folio.before-v3.db`. Waiting entries move to To Buy; amounts, notes, links, and existing dates stay intact. Old dates are not assumed to be purchase dates. Use the same build for the desktop app and CLI after upgrading.
+On first open, this build upgrades an existing planner to **schema 4**, including when a CLI command uses `--dry-run`. Try this version on a temporary profile first. For a schema 3 planner, Folio saves `folio.before-v4.db` before migration. For schema 1 or 2, it saves `folio.before-v3.db` before migrating through both steps. Keep the desktop and CLI on the same version; use the matching older build only with a pre-upgrade backup.
 
 ## Scope and testing
 

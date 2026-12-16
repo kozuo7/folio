@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, errorMessage, type Item, type Week } from "../api";
 import { Appbar } from "../components/Appbar";
 import { ItemDetail } from "../components/ItemDetail";
-import { IconChevronLeft, IconChevronRight } from "../components/Icons";
+import { IconCheck, IconChevronLeft, IconChevronRight } from "../components/Icons";
 import { addDays, courseLabel, longDate, monthShort, parseYmd, plural, PLANNER_TZ, time12, weekday } from "../lib/format";
 import { useApp } from "../state";
 
@@ -108,31 +108,40 @@ export function CalendarView() {
                 </div>
                 <div className="week-items">
                   {[...allDay, ...timed].map((i) => (
-                    <button
-                      key={i.id}
-                      className={["cal-item", `kind-${i.kind}`, i.course ? `c-${i.course.color}` : "c-none", i.status === "done" ? "is-done" : "", i.overdue ? "is-overdue" : "", selected?.id === i.id ? "is-selected" : ""].join(" ")}
-                      onClick={() => setSelected(i)}
-                      onKeyDown={(ev) => {
-                        if (ev.key === "x" && i.kind !== "event") {
-                          ev.preventDefault();
-                          toggleItem(i);
-                        }
-                      }}
-                      title={i.title}
-                    >
-                      <span className="cal-time num">
-                        {i.all_day ? (i.kind === "event" ? "All day" : "Due") : time12(i.due_time)}
-                        {i.kind === "event" && endTime(i) ? `–${endTime(i)}` : ""}
-                      </span>
-                      <span className="cal-title">{i.title}</span>
-                      {i.kind === "event" && i.source === "local" && <span className="cal-course">Personal</span>}
-                      {i.course && (
-                        <span className="cal-course">
-                          <span className={`dot dot-${i.course.color}`} aria-hidden="true" />
-                          {courseLabel(i.course)}
+                    <div key={i.id} className="cal-entry" data-item-id={i.id}>
+                      <button
+                        className={["cal-item", `kind-${i.kind}`, i.course ? `c-${i.course.color}` : "c-none", i.status === "done" ? "is-done" : "", i.overdue ? "is-overdue" : "", selected?.id === i.id ? "is-selected" : ""].join(" ")}
+                        onClick={() => setSelected(i)}
+                        onKeyDown={(ev) => {
+                          if (ev.key === "x" && (i.kind !== "event" || i.appointment)) {
+                            ev.preventDefault();
+                            toggleItem(i);
+                          }
+                        }}
+                        title={i.title}
+                      >
+                        <span className="cal-time num">
+                          {i.all_day ? (i.kind === "event" ? "All day" : "Due") : time12(i.due_time)}
+                          {i.kind === "event" && endTime(i) ? `–${endTime(i)}` : ""}
                         </span>
+                        <span className="cal-title">{i.title}</span>
+                        {i.appointment && <span className="cal-appointment">{i.appointment.state === "attending" ? "Currently attending" : "Personal"}</span>}
+                        {i.course && (
+                          <span className="cal-course">
+                            <span className={`dot dot-${i.course.color}`} aria-hidden="true" />
+                            {courseLabel(i.course)}
+                          </span>
+                        )}
+                      </button>
+                      {i.appointment && (
+                        <button className={"check cal-check" + (i.status === "done" ? " checked" : "")}
+                          role="checkbox" aria-checked={i.status === "done"}
+                          aria-label={i.status === "done" ? `Reopen ${i.title}` : `Mark ${i.title} done`}
+                          onClick={() => toggleItem(i)}>
+                          {i.status === "done" && <IconCheck size={11} />}
+                        </button>
                       )}
-                    </button>
+                    </div>
                   ))}
                 </div>
               </div>

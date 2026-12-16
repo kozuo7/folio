@@ -24,7 +24,31 @@ with tempfile.TemporaryDirectory(prefix="folio-unified-cli-") as data:
     for key in ("id", "title", "due_date", "due_time", "due_at", "notes", "created_at", "semester_id"):
         assert converted["item"][key] == t[key], key
     assert run("show", other["id"])["item"]["kind"] == "task"
-    run("complete", a["id"], code=2)
+    def show():
+        return run("show", a["id"])["item"]
+    imported = next(i for g in run("week")["days"] for i in g["items"] if i["kind"] == "event" and i["source"] == "ics")
+    for action in ("check-in", "complete", "reopen"):
+        for invalid in (imported, other):
+            run("appointment", action, invalid["id"], code=2)
+    assert run("show", imported["id"])["item"] == imported
+    assert run("appointment", "check-in", a["id"], "--dry-run")["item"]["appointment"]["state"] == "attending"
+    assert show()["appointment"]["state"] == "scheduled"
+    env["FOLIO_NOW"] = "2026-12-09T15:52:00Z"
+    first = run("appointment", "check-in", a["id"])["item"]
+    assert first["appointment"]["offset_seconds"] == -480
+    env["FOLIO_NOW"] = "2026-12-09T16:07:00Z"
+    repeat = run("appointment", "check-in", a["id"])
+    assert not repeat["changed"] and repeat["item"] == first
+    late = run("appointment", "create", "--title", "Second", "--date", "2026-12-09", "--time", "10:00")
+    assert run("appointment", "check-in", late["item"]["id"])["item"]["appointment"]["offset_seconds"] == 420
+    done = run("appointment", "complete", a["id"])["item"]
+    assert done["completed_at"] == "2026-12-09T16:07:00.000Z" and done["appointment"]["state"] == "done"
+    run("appointment", "check-in", a["id"], code=2)
+    reopened = run("appointment", "reopen", a["id"])["item"]
+    assert reopened["completed_at"] is None and reopened["appointment"] == first["appointment"]
+    for key in ("id", "title", "due_at", "due_date", "due_time", "location", "notes"):
+        assert reopened[key] == a[key]
+    env["FOLIO_NOW"] = "2026-12-08T15:30:00Z"
     run("task", "edit", a["id"], "--title", "Bad", code=2)
     run("appointment", "edit", a["id"], "--location", "Room B", "--notes", "Updated")
     assert run("show", a["id"])["item"]["location"] == "Room B"
@@ -41,9 +65,21 @@ with tempfile.TemporaryDirectory(prefix="folio-unified-cli-") as data:
         assert a["id"] in [i["id"] for g in week["days"] for i in g["items"]]
         if sem == "fall-2026":
             day = next(g for g in o["next_days"] if g["date"] == "2026-12-09")
-            assert [i["title"] for i in day["items"]] == ["Visit", "Office Hours", "Problem Set 10"]
+            assert [i["title"] for i in day["items"]] == ["Second", "Visit", "Office Hours", "Problem Set 10"]
         else:
             assert o["next_deadline"] is None and o["due_next_7_open"] == 0
+    env["FOLIO_NOW"] = "2026-12-10T16:00:00Z"
+    assert run("show", t["id"])["item"]["appointment"]["state"] == "scheduled"
+    assert show()["appointment"]["state"] == "attending"
     run("undo", str(converted["change_id"]))
     assert run("show", t["id"])["item"]["kind"] == "task"
-    print("PASS appointment CLI creation, conversion dry-run and preservation, edit, term independence, chronology, undo, completion exclusion")
+    # A clock change alone never checks anyone in. Simultaneous writers must
+    # return the same arrival, with only one change in the audit log.
+    race = run("appointment", "create", "--title", "Race", "--date", "2026-12-10", "--time", "10:00")["item"]
+    racers = [subprocess.Popen([binary,"appointment","check-in",race["id"],"--json"],
+        env=dict(env,FOLIO_NOW=f"2026-12-10T16:0{minute}:00Z"), stdout=subprocess.PIPE) for minute in range(6)]
+    replies = [json.loads(p.communicate()[0]) for p in racers]
+    assert sum(r["changed"] for r in replies) == 1
+    assert len({r["item"]["appointment"]["arrived_at"] for r in replies}) == 1
+    print("PASS clock-only changes and simultaneous check-ins")
+    print("PASS appointment CLI creation, conversion dry-run and preservation, edit, term independence, chronology, undo, timing, attendance, repeat, reopen, imported exclusion")

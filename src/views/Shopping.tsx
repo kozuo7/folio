@@ -16,6 +16,7 @@ const UNCATEGORIZED = "uncategorized";
 const LAYOUT_KEY = "folio.shopping.layout";
 
 const money = (n: number) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(n / 100);
+const priceLabel = (cents: number | null) => cents === null ? "Unpriced" : money(cents);
 const priceText = (cents: number | null) => (cents === null ? "" : (cents / 100).toFixed(2));
 const priceCents = (text: string): number | null => {
   const value = text.trim();
@@ -27,6 +28,44 @@ const priceCents = (text: string): number | null => {
   return cents;
 };
 
+type Block = { key: string; name: string; items: Shopping[]; group?: Group; upgrades?: boolean; part?: number };
+
+function sections(group: Group): Block[] {
+  const byName = new Map<string, Shopping[]>();
+  for (const item of group.items) {
+    const name = item.section || "General";
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name)!.push(item);
+  }
+  const blocks: Block[] = [...byName].sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, items]) => ({ key: "section-" + name, name, items, group }));
+  const choices = group.items.filter(i => i.alternative);
+  if (choices.length) blocks.push({ key: "upgrades", name: "Upgrade Picks", group, items: choices, upgrades: true });
+  return blocks;
+}
+
+// Keep small groups intact. Divide only the outliers, then put each block in
+// the shortest column. A heading costs about as much space as one row.
+function columnsFor(blocks: Block[], count: number, split: boolean) {
+  if (count === 1) return [blocks];
+  const target = Math.ceil(blocks.reduce((n, b) => n + b.items.length + 1, 0) / count);
+  const parts = blocks.flatMap(b => {
+    const n = split ? Math.max(1, Math.ceil(b.items.length / target)) : 1;
+    const size = Math.ceil(b.items.length / n);
+    return Array.from({ length: n }, (_, part) => ({
+      ...b, part, items: b.items.slice(part * size, (part + 1) * size),
+    }));
+  });
+  if (parts.length <= count) return parts.map(part => [part]);
+  const columns = Array.from({ length: count }, () => ({ height: 0, blocks: [] as Block[] }));
+  for (const b of [...parts].sort((a, b) => b.items.length - a.items.length)) {
+    const col = columns.reduce((a, c) => c.height < a.height ? c : a);
+    col.blocks.push(b);
+    col.height += b.items.length + 1;
+  }
+  return columns.map(c => c.blocks);
+}
+
 export function ShoppingView() {
   const { version, refresh, toast, navOpts } = useApp();
   const selectedOnce = useRef(false);
@@ -36,8 +75,27 @@ export function ShoppingView() {
   const [editing, setEditing] = useState<Shopping | null>(null);
   const [categoryEdit, setCategoryEdit] = useState<CategoryEdit | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [jump, setJump] = useState<{ id: string } | null>(null);
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState<string[]>([]);
+  const content = useRef<HTMLElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const previous = useRef<string | null>(null);
+  const [width, setWidth] = useState(0);
   const [title, setTitle] = useState("");
+
+  useLayoutEffect(() => {
+    const el = content.current!;
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    setFocusId(null);
+    setTab("to-buy");
+    selectedOnce.current = false;
+    content.current?.closest(".main")?.scrollTo(0, 0);
+  }, [navOpts.nonce]);
 
   useEffect(() => {
     // Refreshes can overlap; only the newest one may land.
@@ -81,21 +139,28 @@ export function ShoppingView() {
     return tab === "bought" ? [...items].sort((a, b) => (b.purchase_date ?? "").localeCompare(a.purchase_date ?? "")) : items;
   }, [data, tab]);
 
-  const blocks = groups.filter((g) => g.items.length > 0);
-  const mode = tab === "bought" ? "bought" : layout;
-  const placement =
-    mode === "grouped"
-      ? blocks.map((g) => `${g.id}=${g.items.map((i) => i.id)}`).join(";")
-      : visible.map((i) => i.id).join(",");
+  const focused = groups.find(g => g.id === focusId);
+  const mode = tab === "bought" ? "bought" : focused ? "focus" : layout;
+  const flat = mode === "list" || mode === "bought";
+  const count = Math.max(1, Math.floor((width + 16) / (flat ? 560 : 410)));
+  const blocks: Block[] = focused ? sections(focused)
+    : flat ? [{ key: "all", name: "", items: visible }]
+    : groups.filter(g => g.items.length).map(g => ({ key: g.id, name: g.name, items: g.items, group: g }));
+  const columns = columnsFor(blocks, count, !focused);
+  const placement = columns.map(col => col.map(b => b.key + "=" + b.items.map(i => i.id)).join(";")).join("|");
 
-  useEffect(() => {
-    if (!jump) return;
-    const block = document.getElementById(`shopping-block-${jump.id}`);
-    block?.focus({ preventScroll: true });
-    block?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-  }, [jump]);
+  useLayoutEffect(() => {
+    const main = content.current?.closest(".main");
+    main?.scrollTo(0, 0);
+    if (focusId) back.current?.focus({ preventScroll: true });
+    else if (previous.current) {
+      content.current?.querySelector<HTMLButtonElement>(`[data-category-id="${CSS.escape(previous.current)}"]`)?.focus({ preventScroll: true });
+    }
+    previous.current = focusId;
+  }, [focusId, tab]);
 
   function chooseLayout(next: Layout) {
+    setFocusId(null);
     localStorage.setItem(LAYOUT_KEY, next);
     setLayout(next);
   }
@@ -123,7 +188,7 @@ export function ShoppingView() {
     }
   }
 
-  const add = () => save(null, { title, status: tab }).then(() => setTitle("")).catch(() => {});
+  const add = () => save(null, { title, status: tab, category_id: focused?.category?.id ?? null }).then(() => setTitle("")).catch(() => {});
   const setStatus = (item: Shopping) => {
     const status: Tab = item.status === "bought" ? "to-buy" : "bought";
     void save(item.id, { status }, status === "bought" ? `Bought “${item.title}”` : `Moved “${item.title}” to To Buy`).catch(() => {});
@@ -136,21 +201,20 @@ export function ShoppingView() {
     });
 
   function openCategory(group: Group) {
-    if (!group.items.length) return toast({ text: `Nothing in ${group.name} yet.` });
-    chooseLayout("grouped");
-    setJump({ id: group.id });
+    setCollapsed([]);
+    setFocusId(group.id);
   }
 
-  const row = (item: Shopping) => {
+  const row = (item: Shopping, stack: number) => {
     const at = groupOf.get(item.id);
     return (
       <li key={item.id}>
         <ShoppingRow
           item={item}
-          stack={at?.index ?? 0}
+          stack={focused ? stack : at?.index ?? 0}
           group={at?.group ?? null}
           tagged={mode === "list"}
-          measure={mode}
+          measure={mode + count}
           expanded={expanded.has(item.id)}
           onToggleNote={() => toggleNote(item.id)}
           onStatus={() => setStatus(item)}
@@ -166,7 +230,9 @@ export function ShoppingView() {
     <div className="page">
       <Appbar label="Shopping" context={<p className="stamp">Personal · All terms</p>} />
       <div className="page-body">
-        <section className="content settings shopping-content">
+        <section ref={content} className="content settings shopping-content" onKeyDown={e => {
+          if (e.key === "Escape" && focused && !editing && !categoryEdit) setFocusId(null);
+        }}>
           <h1 className="page-title">Shopping</h1>
           <div className="form-group setting shopping-totals">
             <div>
@@ -184,6 +250,7 @@ export function ShoppingView() {
               value={tab}
               onChange={(next) => {
                 setEditing(null);
+                setFocusId(null);
                 setTab(next);
               }}
               options={[
@@ -210,7 +277,7 @@ export function ShoppingView() {
               void add();
             }}
           >
-            <input aria-label="Shopping item" placeholder="Add something…" value={title} onChange={(e) => setTitle(e.target.value)} required />
+            <input aria-label="Shopping item" placeholder={focused ? `Add to ${focused.name}…` : "Add something…"} value={title} onChange={(e) => setTitle(e.target.value)} required />
             <button className="btn small">Add</button>
           </form>
           {tab === "to-buy" && data && (
@@ -219,7 +286,8 @@ export function ShoppingView() {
                 {groups.map((g) => (
                   <button
                     key={g.id}
-                    className={"shopping-category" + (g.items.length ? "" : " is-empty")}
+                    aria-pressed={g.id === focusId}
+                    className={"shopping-category" + (g.items.length ? "" : " is-empty") + (g.id === focusId ? " is-on" : "")}
                     data-cat={g.color}
                     data-category-id={g.id}
                     aria-label={`${g.name}, ${g.items.length} to buy`}
@@ -236,42 +304,71 @@ export function ShoppingView() {
               </button>
             </div>
           )}
-          {data && (
-            <RowFlight layout={`${mode}|${placement}`} mode={mode === "bought" ? null : mode}>
-              {mode === "grouped" && blocks.length > 0 ? (
+          {focused && (
+            <div className="shopping-focus" data-cat={focused.color}>
+              <button ref={back} className="btn small" onClick={() => setFocusId(null)}>‹ Back</button>
+              <h2>{focused.name}</h2>
+              <span className="num muted">{focused.items.length} to buy · {money(focused.items.reduce((total, i) => total + (i.estimate_cents ?? 0), 0))} estimated</span>
+              {focused.category && <button className="icon-btn" aria-label={`Edit category ${focused.name}`} onClick={() => setCategoryEdit({ category: focused.category })}><IconPencil size={12} /></button>}
+            </div>
+          )}
+          {data && width > 0 && (
+            <RowFlight layout={JSON.stringify([mode, focusId, placement, collapsed])} mode={mode === "bought" ? null : mode}>
+              {blocks.length && visible.length ? (
                 <div className="shopping-blocks">
-                  {blocks.map((g) => {
-                    const index = groups.indexOf(g);
-                    const known = g.items.filter((i) => i.estimate_cents !== null);
-                    return (
-                      <section key={g.id} id={`shopping-block-${g.id}`} className="shopping-block" data-cat={g.color} aria-labelledby={`shopping-head-${g.id}`} tabIndex={-1}>
-                        <header className="shopping-block-head" data-flight-chrome data-flight-stack={index}>
-                          <h2 id={`shopping-head-${g.id}`}>
-                            <i className="shopping-dot" aria-hidden="true" />
-                            <span className="ellipsis">{g.name}</span>
-                            <span className="num">{g.items.length}</span>
-                          </h2>
-                          {g.category && (
-                            <button className="icon-btn" aria-label={`Edit category ${g.name}`} title="Rename or recolor" onClick={() => setCategoryEdit({ category: g.category })}>
-                              <IconPencil size={12} />
-                            </button>
-                          )}
-                          {known.length > 0 && <span className="num muted">{money(known.reduce((sum, i) => sum + i.estimate_cents!, 0))}</span>}
-                        </header>
-                        <div className="shopping-panel">
-                          <div className="shopping-panel-bg" data-flight-chrome data-flight-stack={index} />
-                          <ul className="shopping-list">{g.items.map(row)}</ul>
-                        </div>
-                      </section>
-                    );
-                  })}
+                  {columns.map((column, index) => (
+                    <div className="shopping-column" key={index}>
+                      {column.map(b => {
+                        const group = b.group;
+                        const closed = focused && collapsed.includes(b.key);
+                        const known = b.items.filter(i => i.estimate_cents !== null);
+                        const heading = <>
+                          <i className="shopping-dot" aria-hidden="true" />
+                          <span className="ellipsis">{b.name}{b.part ? " · continued" : ""}</span>
+                          <span className="num">{b.items.length}</span>
+                        </>;
+                        return (
+                          <section key={b.key + "-" + b.part} className={group ? "shopping-block" : undefined}
+                            id={group && !focused && !b.part ? "shopping-block-" + group.id : undefined}
+                            data-cat={group?.color} aria-label={b.name || undefined}>
+                            {group && (
+                              <header className="shopping-block-head" data-flight-chrome data-flight-stack={index}>
+                                <h2>
+                                  {focused ? (
+                                    <button aria-expanded={!closed} onClick={() => setCollapsed(old => old.includes(b.key) ? old.filter(k => k !== b.key) : [...old, b.key])}>
+                                      <span aria-hidden="true" className="disclosure">›</span>{heading}
+                                    </button>
+                                  ) : <button onClick={() => openCategory(group)}>{heading}</button>}
+                                </h2>
+                                {!focused && group.category && !b.part && (
+                                  <button className="icon-btn" aria-label={`Edit category ${group.name}`} title="Rename or recolor" onClick={() => setCategoryEdit({ category: group.category })}>
+                                    <IconPencil size={12} />
+                                  </button>
+                                )}
+                                {!b.upgrades && known.length > 0 && <span className="num muted">{money(known.reduce((sum, i) => sum + i.estimate_cents!, 0))}</span>}
+                              </header>
+                            )}
+                            {!closed && <div className="shopping-panel">
+                              <div className="shopping-panel-bg" data-flight-chrome data-flight-stack={index} />
+                              <ul className="shopping-list">{b.upgrades ? b.items.map(item => (
+                                <li key={item.id}>
+                                  <button className="shopping-swap" aria-pressed={item.upgraded}
+                                    onClick={() => void save(item.id, { upgraded: !item.upgraded }, "Selection updated").catch(() => {})}>
+                                    <span>{item.upgraded ? item.title : item.alternative!.title}
+                                      <small>{item.upgraded ? "Selected · Restore " : "Replaces "}{item.upgraded ? item.alternative!.title : item.title}</small>
+                                    </span>
+                                    <span className="num">{priceLabel(item.upgraded ? item.estimate_cents : item.alternative!.estimate_cents)}</span>
+                                  </button>
+                                </li>
+                              )) : b.items.map(item => row(item, index))}</ul>
+                            </div>}
+                          </section>
+                        );
+                      })}
+                    </div>
+                  ))}
                 </div>
-              ) : (
-                <div className="shopping-panel">
-                  <div className="shopping-panel-bg" data-flight-chrome />
-                  {visible.length ? <ul className="shopping-list">{visible.map(row)}</ul> : <p className="inset-empty muted">{tab === "bought" ? "Nothing bought yet." : "Nothing to buy."}</p>}
-                </div>
-              )}
+              ) : <p className="inset-empty muted">{focused ? `Nothing in ${focused.name} yet.` : tab === "bought" ? "Nothing bought yet." : "Nothing to buy."}</p>}
             </RowFlight>
           )}
           {editing && data && (
@@ -440,6 +537,8 @@ function ShoppingEditor({ item, categories, onCategory, onDismiss, onSave }: {
   const titleInput = useRef<HTMLInputElement>(null);
   const submitting = useRef(false);
   const [draft, setDraft] = useState(item);
+  const [alternate, setAlternate] = useState(item.alternative?.title ?? "");
+  const [alternatePrice, setAlternatePrice] = useState(priceText(item.alternative?.estimate_cents ?? null));
   const [prices, setPrices] = useState({
     estimate_cents: priceText(item.estimate_cents),
     actual_cents: priceText(item.actual_cents),
@@ -470,6 +569,9 @@ function ShoppingEditor({ item, categories, onCategory, onDismiss, onSave }: {
       const next = { ...draft, estimate_cents: priceCents(prices.estimate_cents), actual_cents: priceCents(prices.actual_cents) };
       // Send only what was edited here, so a CLI change made meanwhile isn't overwritten.
       const patch = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== item[k as keyof Shopping])) as Partial<Shopping>;
+      if (alternate !== (item.alternative?.title ?? "") || alternatePrice !== priceText(item.alternative?.estimate_cents ?? null)) {
+        patch.alternative = alternate.trim() ? { title: alternate.trim(), estimate_cents: priceCents(alternatePrice) } : null;
+      }
       submitting.current = true;
       setSaving(true);
       if (Object.keys(patch).length) await onSave(patch);
@@ -543,6 +645,12 @@ function ShoppingEditor({ item, categories, onCategory, onDismiss, onSave }: {
             </button>
           </div>
         </div>
+        <div className={bought ? "shopping-editor-field" : "shopping-editor-prices"}>
+          <label>Section
+            <input placeholder="General" maxLength={60} value={draft.section ?? ""} onChange={e => set({ section: e.target.value || null })} />
+          </label>
+          {!bought && dateField("date", "Date (optional)")}
+        </div>
         <div className="shopping-editor-prices">
           {(["estimate_cents", "actual_cents"] as const).map((key) => (
             <label key={key}>
@@ -551,13 +659,18 @@ function ShoppingEditor({ item, categories, onCategory, onDismiss, onSave }: {
             </label>
           ))}
         </div>
-        {bought ? (
+        {!bought && <details>
+          <summary>{item.upgraded ? "Standard option" : "Upgrade pick"}</summary>
+          <div className="shopping-editor-prices">
+            <label>Alternative title<input value={alternate} onChange={e => setAlternate(e.target.value)} /></label>
+            <label>Estimate ($)<input inputMode="decimal" value={alternatePrice} onChange={e => setAlternatePrice(e.target.value)} /></label>
+          </div>
+        </details>}
+        {bought && (
           <div className={earlier ? "shopping-editor-prices" : "shopping-editor-field"}>
             {dateField("purchase_date", "Purchase date")}
             {earlier && dateField("date", "Earlier date")}
           </div>
-        ) : (
-          dateField("date", "Date (optional)")
         )}
         <label>
           Link

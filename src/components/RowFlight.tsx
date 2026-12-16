@@ -17,14 +17,14 @@ import { Component, createRef, type ReactNode } from "react";
 type Rect = { x: number; y: number; w: number; h: number };
 type Chrome = { ghost: HTMLElement; rect: Rect; opacity: number };
 type FocusSpot = { id: string; control: string; index: number };
-type Spot = { rect: Rect; tint: string };
+type Spot = { rect: Rect; tint: string; stack: string };
 type Snapshot = { regroup: boolean; rows: Map<string, Spot>; chrome: Chrome[]; focus: FocusSpot | null } | null;
 
 type Props = {
   /** Identifies where every row sits. A change starts a flight. */
   layout: string;
   /** The arrangement rows fly between. Null for a different set of rows, which just appears. */
-  mode: "list" | "grouped" | null;
+  mode: "list" | "grouped" | "focus" | null;
   children: ReactNode;
 };
 
@@ -75,7 +75,7 @@ export class RowFlight extends Component<Props> {
     }
     return {
       regroup,
-      rows: new Map(rows.map((el) => [el.dataset.flight!, { rect: rectOf(el), tint: getComputedStyle(el).backgroundColor }])),
+      rows: new Map(rows.map((el) => [el.dataset.flight!, { rect: rectOf(el), tint: getComputedStyle(el).backgroundColor, stack: el.dataset.flightStack ?? "0" }])),
       chrome,
       focus: home && active ? { id: home.dataset.flight!, control: active.dataset.control ?? "", index: rows.indexOf(home) } : null,
     };
@@ -84,8 +84,13 @@ export class RowFlight extends Component<Props> {
   componentDidUpdate(_prev: Props, _state: unknown, snap: Snapshot) {
     if (!snap) return;
     this.land();
+    // Measure the destination after resetting the scroll, even when the user
+    // opened a heading far down a long overview.
+    if (snap.regroup && (_prev.mode === "focus" || this.props.mode === "focus")) {
+      this.root.current?.closest(".main")?.scrollTo(0, 0);
+    }
     this.restoreFocus(snap.focus);
-    if (!stillness()) this.launch(snap);
+    if (!stillness()) this.launch(snap, _prev.mode === "focus");
   }
 
   componentWillUnmount() {
@@ -116,7 +121,7 @@ export class RowFlight extends Component<Props> {
     }
   }
 
-  private launch(snap: NonNullable<Snapshot>) {
+  private launch(snap: NonNullable<Snapshot>, returning: boolean) {
     const { regroup } = snap;
     const root = this.root.current!;
     const rows = this.rows();
@@ -126,12 +131,13 @@ export class RowFlight extends Component<Props> {
       return { el, to: rectOf(el), from: was?.rect, tints: [was?.tint, getComputedStyle(el).backgroundColor], slot: rectOf(el.parentElement!).h };
     });
     const base = rectOf(root);
-    const stacks = [...new Set(rows.map((el) => el.dataset.flightStack ?? "0"))].sort((a, b) => Number(a) - Number(b));
+    const stackOf = (el: HTMLElement) => (returning ? snap.rows.get(el.dataset.flight!)?.stack : undefined) ?? el.dataset.flightStack ?? "0";
+    const stacks = [...new Set(rows.map(stackOf))].sort((a, b) => Number(a) - Number(b));
     const place = new Map<string, number>();
-    const closing = this.props.mode === "list";
+    const closing = returning || this.props.mode === "list";
 
     for (const { el, from, to, tints, slot } of plan) {
-      const stack = el.dataset.flightStack ?? "0";
+      const stack = stackOf(el);
       const nth = place.get(stack) ?? 0;
       place.set(stack, nth + 1);
       if (!from) {

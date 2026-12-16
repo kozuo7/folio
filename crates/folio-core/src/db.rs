@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::error::{FolioError, Result};
 use crate::time;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Directory holding `folio.db`. `FOLIO_DATA_DIR` overrides it (tests, alternate profiles);
 /// otherwise `$XDG_DATA_HOME/folio`, i.e. `~/.local/share/folio` on Fedora. The desktop app and
@@ -43,21 +43,22 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     configure(&conn)?;
-    back_up_before_v3(&conn, path)?;
+    back_up_before_upgrade(&conn, path)?;
     migrate(&conn)?;
     Ok(conn)
 }
 
-/// v3 rewrites existing shopping rows, so keep one untouched copy of the planner beside it.
-fn back_up_before_v3(conn: &Connection, path: &Path) -> Result<()> {
+/// Preserve the original schema, including planners that skip v3.
+fn back_up_before_upgrade(conn: &Connection, path: &Path) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let backup = path.with_file_name("folio.before-v3.db");
-    if !(1..3).contains(&version) || backup.exists() {
+    let next = if version == 3 { 4 } else { 3 };
+    let backup = path.with_file_name(format!("folio.before-v{next}.db"));
+    if !(1..SCHEMA_VERSION).contains(&version) || backup.exists() {
         return Ok(());
     }
     // Write under a private name first: a half-written copy must never pass for a good one, and
     // the app and the CLI may both get here at once.
-    let partial = path.with_file_name(format!("folio.before-v3.{}.tmp", std::process::id()));
+    let partial = path.with_file_name(format!("folio.before-v{next}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&partial);
     conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
     #[cfg(unix)]
@@ -218,7 +219,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         if version < 2 {
             conn.execute_batch("ALTER TABLE semesters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; CREATE TABLE shopping (id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
         }
-        shopping_v3(conn)?;
+        if version < 3 {
+            shopping_v3(conn)?;
+        }
+        if version < 4 {
+            conn.execute_batch("ALTER TABLE items ADD COLUMN arrived_at TEXT")?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())
     })();

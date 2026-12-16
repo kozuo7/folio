@@ -56,11 +56,20 @@ pub struct Item {
     /// Local tracking status only. "done" never means "submitted to Canvas".
     pub status: String,
     pub completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appointment: Option<Attendance>,
     pub overdue: bool,
     /// True when the item was absent from the most recent import of its semester.
     pub not_in_latest_import: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Attendance {
+    pub state: &'static str,
+    pub arrived_at: Option<String>,
+    pub offset_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

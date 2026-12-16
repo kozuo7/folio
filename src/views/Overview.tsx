@@ -223,7 +223,7 @@ function OvRow({
 }) {
   const { toggleItem } = useApp();
   const done = item.status === "done";
-  const event = item.kind === "event" || item.kind === "shopping";
+  const event = (item.kind === "event" && !item.appointment) || item.kind === "shopping";
   const when = item.all_day ? "All day" : time12(item.due_time);
   const cls = ["ov-row", done ? "is-done" : "", item.overdue ? "is-overdue" : "", selected ? "is-selected" : ""].join(" ");
   return (
@@ -280,7 +280,7 @@ function OvRow({
                   {courseLabel(item.course)}
                 </span>
               </>
-            ) : item.kind === "shopping" ? ("Shopping") : item.source === "local" ? (
+            ) : item.kind === "shopping" ? ("Shopping") : item.appointment ? (item.appointment.state === "attending" ? "Currently attending" : "Personal appointment") : item.source === "local" ? (
               "Personal"
             ) : (
               "No course"

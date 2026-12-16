@@ -22,6 +22,7 @@ export type Item = {
   notes: string | null;
   status: "open" | "done";
   completed_at: string | null;
+  appointment?: { state: "scheduled" | "attending" | "done"; arrived_at: string | null; offset_seconds: number | null };
   overdue: boolean;
   not_in_latest_import: boolean;
   created_at: string;
@@ -226,7 +227,11 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
-export type Shopping = {id:string; title:string; status:"to-buy"|"bought"; category_id:string|null; estimate_cents:number|null; actual_cents:number|null; link:string|null; note:string|null; date:string|null; purchase_date:string|null};
+export type Shopping = {
+  section: string | null;
+  alternative: { title: string; estimate_cents: number | null } | null;
+  upgraded: boolean;
+  id:string; title:string; status:"to-buy"|"bought"; category_id:string|null; estimate_cents:number|null; actual_cents:number|null; link:string|null; note:string|null; date:string|null; purchase_date:string|null};
 export type ShoppingCategory = {id:string; name:string; color:string; position:number};
 export type ShoppingTotals = {remaining_cents:number; spent_cents:number; remaining_unpriced:number; spent_unpriced:number};
 export type ShoppingState = {items:Shopping[]; categories:ShoppingCategory[]; totals:ShoppingTotals};
@@ -251,6 +256,7 @@ export const api = {
   overview: (semester: string) => invoke<Overview>("overview", { semester }),
   listItems: (filter: ItemFilter) => invoke<Item[]>("list_items", { filter }),
   week: (semester: string, anchor?: string | null) => invoke<Week>("week", { semester, anchor: anchor ?? null }),
+  checkIn: (id: string) => invoke<WriteResult<Item>>("check_in", { id }),
   complete: (id: string) => invoke<WriteResult<Item>>("complete_item", { id }),
   reopen: (id: string) => invoke<WriteResult<Item>>("reopen_item", { id }),
   undo: (changeId: number) => invoke<WriteResult<unknown>>("undo_change", { changeId }),

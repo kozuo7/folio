@@ -323,7 +323,14 @@ fn unified_appointments() {
     assert_eq!(o.due_next_7_open, baseline.due_next_7_open);
     let day = o.next_days.iter().find(|g| g.date == "2026-12-09").unwrap();
     assert_eq!(day.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Synthetic visit", "Office Hours", "Problem Set 10"]);
-    assert!(s.complete(&a.id).is_err());
+    let arrival = s.check_in(&a.id).unwrap();
+    assert!(!s.check_in(&a.id).unwrap().changed);
+    let done = s.complete(&a.id).unwrap();
+    assert!(done.item.completed_at.is_some());
+    s.undo(done.change_id.unwrap()).unwrap();
+    assert_eq!(s.item(&a.id).unwrap().appointment.unwrap().state, "attending");
+    s.undo(arrival.change_id.unwrap()).unwrap();
+    assert_eq!(s.item(&a.id).unwrap().appointment.unwrap().state, "scheduled");
     assert!(s.update_item(&a.id, ItemPatch { due_time: Some("".into()), ..Default::default() }).is_err());
     let edit = s.update_item(&a.id, ItemPatch { due_time: Some("16:00".into()), location: Some("Room B".into()), ..Default::default() }).unwrap();
     assert_eq!(edit.item.location.as_deref(), Some("Room B"));
@@ -463,4 +470,32 @@ fn shopping_waiting_folds_and_purchase_dates_are_never_invented() {
     assert_eq!((&old["status"], old.get("category_id")), (&json!("to-buy"), Some(&json!(null))));
     assert_eq!(state["totals"]["remaining_cents"], 500);
     assert_eq!(state["totals"]["spent_cents"], 1850);
+}
+
+#[test]
+fn shopping_swap_has_one_price_and_one_identity() {
+    use serde_json::json;
+    let mut s = Store::in_memory(Actor::Gui).unwrap();
+    let standard = s.save_shopping(None, json!({
+        "title":"Kettle", "estimate_cents":3500, "link":"https://example.com/basic",
+        "section":"Equipment", "note":"Keep this",
+        "alternative":{"title":"Gooseneck", "estimate_cents":8500}
+    })).unwrap().item;
+    let id = standard["id"].as_str().unwrap();
+    for bad in [json!({"alternative":{"title":"Invalid","estimate_cents":-1}}),
+                json!({"alternative":{"estimate_cents":5}}), json!({"section":" "}),
+                json!({"upgraded":true,"title":"Conflicting edit"})] {
+        assert!(s.save_shopping(Some(id), bad).is_err());
+    }
+    let upgrade = s.save_shopping(Some(id), json!({"upgraded":true})).unwrap();
+    assert_eq!(upgrade.item["title"], "Gooseneck");
+    assert!(upgrade.item["link"].is_null());
+    assert_eq!(upgrade.item["note"], "Keep this");
+    assert!(!s.save_shopping(Some(id), json!({"upgraded":true})).unwrap().changed);
+    assert_eq!(s.shopping_totals().unwrap()["remaining_cents"], 8500);
+    s.undo(upgrade.change_id.unwrap()).unwrap();
+    assert_eq!(s.shopping().unwrap(), vec![standard.clone()]);
+    s.save_shopping(Some(id), json!({"upgraded":true})).unwrap();
+    assert_eq!(s.save_shopping(Some(id), json!({"upgraded":false})).unwrap().item, standard);
+    assert_eq!(s.shopping_totals().unwrap()["remaining_cents"], 3500);
 }

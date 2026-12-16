@@ -5,6 +5,7 @@ import { IconCheck } from "./Icons";
 
 export function statusText(i: Item): string {
   if (i.status === "done") return "Done";
+  if (i.appointment) return i.appointment.state === "attending" ? "Currently attending" : "Scheduled";
   if (i.overdue) return "Overdue";
   return "Open";
 }
