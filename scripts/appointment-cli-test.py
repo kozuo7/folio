@@ -83,3 +83,19 @@ with tempfile.TemporaryDirectory(prefix="folio-unified-cli-") as data:
     assert len({r["item"]["appointment"]["arrived_at"] for r in replies}) == 1
     print("PASS clock-only changes and simultaneous check-ins")
     print("PASS appointment CLI creation, conversion dry-run and preservation, edit, term independence, chronology, undo, timing, attendance, repeat, reopen, imported exclusion")
+
+    # Today's event stays in next_days. Later personal appointments cross terms
+    # and refill the four visible places as the user completes them.
+    ids = {}
+    for day in (22, 20, 18, 19, 21):
+        ids[day] = run("appointment", "create", "--title", f"Workshop {day}",
+                       "--date", f"2026-12-{day}", "--time", "09:00")["item"]["id"]
+    def upcoming():
+        return [item["id"] for item in run("overview")["upcoming_appointments"]]
+    run("semester", "use", "fall-2026")
+    assert upcoming() == [ids[d] for d in (18, 19, 20, 21)]
+    run("appointment", "complete", ids[18])
+    assert upcoming() == [ids[d] for d in (19, 20, 21, 22)]
+    run("appointment", "reopen", ids[18])
+    assert upcoming()[0] == ids[18]
+    print("PASS upcoming appointments beyond seven days, order, cap, completion and refill")

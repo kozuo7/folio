@@ -1289,6 +1289,19 @@ impl Store {
         let due_next_7_open = next_days.iter().flat_map(|g| &g.items).filter(|i| WORK_KINDS.contains(&i.kind.as_str()) && i.status == "open").count() as i64;
         let done_next_7 = next_days.iter().flat_map(|g| &g.items).filter(|i| WORK_KINDS.contains(&i.kind.as_str()) && i.status == "done").count() as i64;
 
+        // Personal events follow the user across terms. Today's stay in the agenda.
+        let upcoming_appointments = {
+            let sql = format!(
+                "SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id
+                 WHERE i.kind = 'event' AND i.source = 'local' AND i.deleted_at IS NULL
+                   AND i.status = 'open' AND i.due_date > ?1
+                 ORDER BY i.due_at, i.title, i.id LIMIT 4"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([today.to_string()], |r| row_to_item(r, &now))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
         let next_deadline = {
             let sql = format!(
                 "SELECT {ITEM_COLS} FROM items i LEFT JOIN courses c ON c.id = i.course_id
@@ -1305,6 +1318,7 @@ impl Store {
             semester: self.semester(&sem)?,
             overdue,
             next_days,
+            upcoming_appointments,
             next_deadline,
             open_count: count("SELECT COUNT(*) FROM items WHERE semester_id = ?1 AND deleted_at IS NULL AND kind IN ('assignment','task') AND status = 'open'")?,
             due_next_7_open,

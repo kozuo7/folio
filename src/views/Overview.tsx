@@ -3,16 +3,8 @@ import { api, errorMessage, type Item, type Overview } from "../api";
 import { Appbar } from "../components/Appbar";
 import { ItemDetail } from "../components/ItemDetail";
 import { IconCheck, IconImport, IconPlus, IconToday } from "../components/Icons";
-import { courseLabel, instantLocal, monthShort, parseYmd, plural, relativeDay, shortDate, stamp, time12, untilInstant } from "../lib/format";
+import { addDays, courseLabel, instantLocal, plural, relativeDay, shortDate, stamp, time12 } from "../lib/format";
 import { useApp } from "../state";
-
-/*
- * Overview, laid out like a Reminders smart list. The unified toolbar holds Today and Add;
- * the page opens with the greeting title, a one-line count, and the single next deadline.
- * Today is the first inset list. Overdue sits beside it on wide windows (below it otherwise),
- * still visible but second. The rest of the week follows, then the import status line.
- * A detail inspector exists only while something is selected.
- */
 
 export function OverviewView() {
   const { semester, version, boot, openTaskEditor, toast, navigate } = useApp();
@@ -26,7 +18,7 @@ export function OverviewView() {
       .then((o) => {
         if (!live) return;
         setData(o);
-        const pool = [...o.overdue, ...o.next_days.flatMap((g) => g.items), ...(o.next_deadline ? [o.next_deadline] : [])];
+        const pool = [...o.overdue, ...o.upcoming_appointments, ...o.next_days.flatMap((g) => g.items), ...(o.next_deadline ? [o.next_deadline] : [])];
         setSelected((s) => (s ? pool.find((i) => i.id === s.id) ?? null : null));
       })
       .catch((e) => toast({ text: errorMessage(e), tone: "error" }));
@@ -44,7 +36,7 @@ export function OverviewView() {
 
   const goToday = useCallback(() => {
     const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const target = document.getElementById("ov-today") ?? document.getElementById("ov-next");
+    const target = document.getElementById("ov-today");
     const main = document.getElementById("main");
     if (target && main) {
       const top = target.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop - 68;
@@ -76,18 +68,18 @@ export function OverviewView() {
 
   if (!data) return <div className="ov page" />;
   const name = boot.settings.display_name.trim();
-  const upcoming = data.next_days.reduce((n, g) => n + g.items.length, 0);
-  const todayGroup = data.next_days.find((g) => g.date === data.today);
-  const later = data.next_days.filter((g) => g.date !== data.today);
+  const today = data.next_days.find(g => g.date === data.today)?.items ?? [];
+  const open = today.filter(i => i.status !== "done");
+  const done = today.filter(i => i.status === "done");
+  const later = data.next_days.flatMap(g => g.date === data.today ? [] : g.items)
+    .filter(i => !i.appointment && i.status !== "done");
+  const beyondWeek = data.next_deadline && data.next_deadline.due_date > addDays(data.today, 6) ? data.next_deadline : null;
   const paneOpen = !!selected;
   const select = (i: Item) => i.kind === "shopping" ? navigate("shopping", {selectId:i.id}) : setSelected(i);
-  const selectNext = () => {
-    const next = data.next_deadline;
-    if (!next) return;
-    const inList = rowEl(next.id);
-    setSelected(next);
-    inList?.scrollIntoView({ block: "nearest" });
-  };
+  const row = (item: Item, withDate = true) => (
+    <OvRow key={item.id} item={item} selected={selected?.id === item.id} paneOpen={paneOpen}
+      withDate={withDate} onSelect={select} today={data.today} />
+  );
 
   return (
     <div className={"ov page" + (paneOpen ? " has-pane" : "")}>
@@ -118,75 +110,52 @@ export function OverviewView() {
           {!data.has_items ? (
             <EmptyNoCalendar semesterName={data.semester.name} />
           ) : (
-            <>
-              <div className={"ov-grid" + (data.overdue.length > 0 ? " has-side" : "")}>
-                {data.next_deadline && <UpNext item={data.next_deadline} data={data} selected={selected?.id === data.next_deadline.id} onSelect={selectNext} />}
-
-                <section className="ov-sec ov-today-sec is-today" id="ov-today" aria-label={`Today, ${data.today}`}>
-                  <h2 className="group-h">
-                    Today <span className="group-sub num">{shortDate(data.today)}</span>
-                    {todayGroup && <span className="group-count num">{todayGroup.items.length}</span>}
-                  </h2>
-                  {todayGroup ? (
-                    <ul className="inset-list ov-rows">
-                      {todayGroup.items.map((i) => (
-                        <OvRow key={i.id} item={i} selected={selected?.id === i.id} paneOpen={paneOpen} onSelect={select} />
-                      ))}
-                    </ul>
-                  ) : upcoming === 0 ? (
-                    <div className="inset-list inset-empty" data-testid="empty-week">
-                      <p className="quiet-title">Nothing scheduled in the next 7 days.</p>
-                      <p className="muted">
-                        {data.next_deadline
-                          ? `The next deadline is ${data.next_deadline.title}, ${shortDate(data.next_deadline.due_date)}.`
-                          : data.open_count === 0
-                            ? "Every tracked item in this term is done."
-                            : "No upcoming deadlines are scheduled."}
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="inset-list inset-empty">
-                      <p className="muted">Nothing scheduled today.</p>
-                    </div>
-                  )}
-                </section>
-
-                {data.overdue.length > 0 && (
-                  <section className="ov-sec ov-side is-overdue" aria-labelledby="ov-overdue-h">
-                    <h2 id="ov-overdue-h" className="group-h">
-                      Overdue <span className="group-count num">{data.overdue.length}</span>
+              <div className="ov-grid">
+                <div className="ov-agenda">
+                  <section className="ov-sec is-today" id="ov-today" aria-label="Today">
+                    <h2 className="group-h">Today <span className="group-sub num">{shortDate(data.today)}</span>
+                      {done.length > 0 && <span className="group-count">{done.length} done</span>}
                     </h2>
-                    <ul className="inset-list ov-rows">
-                      {data.overdue.map((i) => (
-                        <OvRow key={i.id} item={i} withDate selected={selected?.id === i.id} paneOpen={paneOpen} onSelect={select} />
-                      ))}
-                    </ul>
+                    {today.length ? (
+                      <AgendaList items={[...open, ...done]} limit={4} render={i => row(i, false)} />
+                    ) : <p className="inset-list inset-empty muted">Nothing scheduled today.</p>}
                   </section>
-                )}
 
-                <div id="ov-next" className="ov-later">
-                  {later.length > 0 && (
-                    <h2 className="group-h ov-later-h">
-                      Next 7 Days <span className="group-count num">{later.reduce((n, g) => n + g.items.length, 0)}</span>
-                    </h2>
-                  )}
-                  {later.map((g) => (
-                    <section key={g.date} className="ov-day" aria-label={`${relativeDay(g.date, data.today)}, ${g.date}`}>
-                      <h3 className="day-h">
-                        {relativeDay(g.date, data.today)} <span className="group-sub num">{relativeDay(g.date, data.today) === "Tomorrow" ? shortDate(g.date) : dayMonth(g.date)}</span>
-                      </h3>
-                      <ul className="inset-list ov-rows">
-                        {g.items.map((i) => (
-                          <OvRow key={i.id} item={i} selected={selected?.id === i.id} paneOpen={paneOpen} onSelect={select} />
-                        ))}
-                      </ul>
+                  {data.overdue.length > 0 && (
+                    <section className="ov-sec is-overdue">
+                      <h2 className="group-h">Overdue <span className="group-count num">{data.overdue.length}</span></h2>
+                      <AgendaList items={data.overdue} limit={3} render={i => row(i)} />
                     </section>
-                  ))}
+                  )}
+
+                  <section className="ov-sec">
+                    <h2 className="group-h">Ahead <span className="group-sub">{shortDate(addDays(data.today, 1))} – {shortDate(addDays(data.today, 6))}</span>
+                      <button className="link-line group-count" onClick={() => navigate("calendar")}>Calendar →</button>
+                    </h2>
+                    {later.length ? <AgendaList items={later} limit={4} render={i => row(i)} /> :
+                      <p className="inset-list inset-empty muted">No tasks, classes or shopping planned for these days.</p>}
+                  </section>
                 </div>
 
+                <section className="ov-sec ov-appts" aria-label="Upcoming appointments">
+                  <h2 className="group-h">Upcoming appointments
+                    <span className="group-count">All terms</span>
+                  </h2>
+                  {data.upcoming_appointments.length ? (
+                    <ul className="inset-list ov-rows">{data.upcoming_appointments.map(i => row(i))}</ul>
+                  ) : <p className="inset-list inset-empty muted">No appointments scheduled after today.</p>}
+                </section>
+
+                {beyondWeek && (
+                  <section className="ov-sec">
+                    <h2 className="group-h">Next deadline beyond this week
+                      <button className="link-line group-count" onClick={() => navigate("assignments")}>Assignments →</button>
+                    </h2>
+                    <ul className="inset-list ov-rows">{row(beyondWeek)}</ul>
+                  </section>
+                )}
                 <Footer data={data} />
               </div>
-            </>
           )}
         </div>
 
@@ -204,8 +173,22 @@ function rowEl(id: string) {
   return document.querySelector<HTMLElement>(`.ov li[data-item-id="${CSS.escape(id)}"]`);
 }
 
-function dayMonth(d: string) {
-  return `${parseYmd(d).d} ${monthShort(d)}`;
+function AgendaList({ items, limit, render }: {
+  items: Item[];
+  limit: number;
+  render: (item: Item) => JSX.Element;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <>
+      <ul className="inset-list ov-rows">{items.slice(0, expanded ? items.length : limit).map(render)}</ul>
+      {items.length > limit && (
+        <button className="link-line ov-more" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Show less" : `Show ${items.length - limit} more`}
+        </button>
+      )}
+    </>
+  );
 }
 
 function OvRow({
@@ -214,7 +197,9 @@ function OvRow({
   paneOpen,
   onSelect,
   withDate,
+  today,
 }: {
+  today: string;
   item: Item;
   selected: boolean;
   paneOpen: boolean;
@@ -224,6 +209,7 @@ function OvRow({
   const { toggleItem } = useApp();
   const done = item.status === "done";
   const event = (item.kind === "event" && !item.appointment) || item.kind === "shopping";
+  const date = shortDate(item.due_date) + (item.due_date.slice(0, 4) !== today.slice(0, 4) ? " " + item.due_date.slice(0, 4) : "");
   const when = item.all_day ? "All day" : time12(item.due_time);
   const cls = ["ov-row", done ? "is-done" : "", item.overdue ? "is-overdue" : "", selected ? "is-selected" : ""].join(" ");
   return (
@@ -231,6 +217,7 @@ function OvRow({
       className={cls}
       tabIndex={0}
       data-item-id={item.id}
+      title={item.title}
       aria-selected={selected}
       onClick={() => onSelect(item)}
       onFocus={(e) => {
@@ -280,7 +267,7 @@ function OvRow({
                   {courseLabel(item.course)}
                 </span>
               </>
-            ) : item.kind === "shopping" ? ("Shopping") : item.appointment ? (item.appointment.state === "attending" ? "Currently attending" : "Personal appointment") : item.source === "local" ? (
+            ) : item.kind === "shopping" ? ("Shopping") : item.appointment ? (item.appointment.state === "attending" ? "Currently attending" : withDate ? item.location || relativeDay(item.due_date, today) : "Personal appointment") : item.source === "local" ? (
               "Personal"
             ) : (
               "No course"
@@ -296,7 +283,9 @@ function OvRow({
           {done && <span className="visually-hidden">Done</span>}
         </span>
       </div>
-      <span className="ov-when num">{withDate ? <>{shortDate(item.due_date)}<span className="ov-when-sub">{item.all_day ? "all day" : time12(item.due_time)}</span></> : when}</span>
+      <span className="ov-when num">
+        {withDate ? <>{date}<span className="ov-when-sub">{when}</span></> : when}
+      </span>
     </li>
   );
 }
@@ -313,31 +302,11 @@ function moveFocus(el: HTMLElement, dir: 1 | -1) {
 function Counts({ data }: { data: Overview }) {
   return (
     <p className="page-sub ov-summary num">
-      {data.overdue.length > 0 ? <span className="overdue">{data.overdue.length} overdue</span> : <span>Nothing overdue</span>}
-      <span className="ov-dot" aria-hidden="true">·</span>
-      <span>{data.due_next_7_open} open in the next 7 days</span>
+      {data.overdue.length > 0 && <><span className="overdue">{data.overdue.length} overdue</span><span className="ov-dot">·</span></>}
+      {data.due_next_7_open > 0 ? `${plural(data.due_next_7_open, "task")} due over the next 7 days`
+        : data.upcoming_appointments.length ? `Next appointment after today · ${shortDate(data.upcoming_appointments[0].due_date)} at ${time12(data.upcoming_appointments[0].due_time)}`
+        : "No tasks due in the next 7 days"}
     </p>
-  );
-}
-
-/** The single next deadline: the first thing to act on. Selecting it opens its detail. */
-function UpNext({ item, data, selected, onSelect }: { item: Item; data: Overview; selected: boolean; onSelect: () => void }) {
-  return (
-    <button className={"upnext" + (selected ? " is-selected" : "")} onClick={onSelect} data-testid="next-deadline" title="Show details">
-      <span className="upnext-label">Next up</span>
-      <span className="upnext-title">{item.title}</span>
-      <span className="upnext-when num">
-        {relativeDay(item.due_date, data.today)}
-        {item.all_day ? "" : ` at ${time12(item.due_time)}`}
-        {!item.all_day && <span className="upnext-soft"> · {untilInstant(item.due_at, data.now)}</span>}
-      </span>
-      {item.course && (
-        <span className="upnext-course">
-          <span className={`dot dot-${item.course.color}`} aria-hidden="true" />
-          {courseLabel(item.course)}
-        </span>
-      )}
-    </button>
   );
 }
 
@@ -363,7 +332,7 @@ function Footer({ data }: { data: Overview }) {
           </button>
         </p>
       ) : (
-        <p className="ov-foot-line">No calendar imported for {data.semester.name}.</p>
+        <p className="ov-foot-line">No calendar imported for {data.semester.name}. <button className="link-line inline" onClick={() => navigate("import")}>Import .ics →</button></p>
       )}
     </footer>
   );

@@ -6,11 +6,18 @@
   <p><a href="#what-folio-does">Features</a> · <a href="#use-folio-with-an-ai-assistant">AI assistant</a> · <a href="#try-it-on-fedora">Try it</a> · <a href="#use-it-from-the-terminal">CLI</a></p>
 </div>
 
-![Folio's agenda and appointment detail on synthetic demo data](docs/media/overview.png)
+![Folio Overview with synthetic coursework and upcoming appointments](docs/media/overview.png)
 
 I built Folio because I wanted to see what was due without bouncing between Canvas and my calendar. An assignment, office hours, and an appointment belong in the same view, but they shouldn’t all behave like homework.
 
-## New in 0.1.1
+## New in 0.1.2
+
+- Overview shows the next four open personal appointments across terms, even when the first is weeks away. Today's appointments stay in Today.
+- Today puts open items first. Overdue and upcoming work have short, expandable lists. A quiet week still shows the next deadline.
+- The desktop view refreshes after CLI changes. The JSON overview adds `upcoming_appointments` while keeping the existing week and deadline fields.
+- No new database migration from 0.1.1.
+
+## Previously in 0.1.1
 
 - **Shopping drill-down.** Open a category to see collapsible sections. Rows animate into place and back, with reduced-motion support. Wider windows use side-by-side columns; compact windows stack them.
 - **Upgrade Picks.** Link a standard item and an alternative so only the selected option counts in the estimate. Existing shopping lists aren’t reorganized automatically.

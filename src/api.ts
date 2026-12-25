@@ -83,6 +83,7 @@ export type Overview = {
   semester: Semester;
   overdue: Item[];
   next_days: DayGroup[];
+  upcoming_appointments: Item[];
   next_deadline: Item | null;
   open_count: number;
   due_next_7_open: number;

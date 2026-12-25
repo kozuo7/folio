@@ -115,6 +115,7 @@ pub struct Overview {
     pub semester: Semester,
     pub overdue: Vec<Item>,
     pub next_days: Vec<DayGroup>,
+    pub upcoming_appointments: Vec<Item>,
     pub next_deadline: Option<Item>,
     pub open_count: i64,
     pub due_next_7_open: i64,
