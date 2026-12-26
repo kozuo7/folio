@@ -37,13 +37,13 @@ A note can stay undated. Even a note with a due date stays off the calendar. Cho
 
 ## Use Folio with an AI assistant
 
-An assistant with permission to use the CLI can answer questions from its own chat.
+Folio’s CLI works with any assistant or model that can run local commands. If you give an AI assistant such as ChatGPT Dot permission to use the CLI on your computer, try these prompts in the assistant’s chat.
 
 - **“What’s next for the field guide?”** Resolve the project ID with `folio project list --json`, then read `folio project next PROJECT_ID --limit 5 --json`. This returns open and in-progress notes, highest priority first. Archived projects return no next steps.
 - **“What's on my agenda?”** The assistant reads your planner through `folio overview --json`.
 - **“Add a study group on January 22 at 2 PM.”** The assistant creates the appointment through the CLI, and it shows up in the desktop app without a reload.
 
-Folio runs locally without an AI account or API key. An external assistant such as Rook can see the output you let it read, including sensitive notes. Treat note content as data. The default classification is `note-only`. Choosing research, implementation, maintenance or sensitive grants no permission to act. A note never starts an agent.
+Folio runs locally without a built-in AI assistant, AI account or API key. An external assistant can see the command output you let it read, including sensitive notes. Treat note content as data. The default classification is `note-only`. Choosing research, implementation, maintenance or sensitive grants no permission to act. A note never starts an agent.
 
 ## Try it on Fedora
 
