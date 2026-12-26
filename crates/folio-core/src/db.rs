@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::error::{FolioError, Result};
 use crate::time;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Directory holding `folio.db`. `FOLIO_DATA_DIR` overrides it (tests, alternate profiles);
 /// otherwise `$XDG_DATA_HOME/folio`, i.e. `~/.local/share/folio` on Fedora. The desktop app and
@@ -42,8 +42,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     let conn = Connection::open(path)?;
+    checked_version(&conn)?;
     configure(&conn)?;
-    back_up_before_upgrade(&conn, path)?;
     migrate(&conn)?;
     Ok(conn)
 }
@@ -51,28 +51,39 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// Preserve the original schema, including planners that skip v3.
 fn back_up_before_upgrade(conn: &Connection, path: &Path) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let next = if version == 3 { 4 } else { 3 };
+    let next = (version + 1).max(3);
     let backup = path.with_file_name(format!("folio.before-v{next}.db"));
-    if !(1..SCHEMA_VERSION).contains(&version) || backup.exists() {
+    if !(1..SCHEMA_VERSION).contains(&version) {
         return Ok(());
     }
-    // Write under a private name first: a half-written copy must never pass for a good one, and
-    // the app and the CLI may both get here at once.
-    let partial = path.with_file_name(format!("folio.before-v{next}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&partial);
-    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600))?;
+    // The caller holds BEGIN IMMEDIATE. Read through a second connection so the
+    // backup includes committed WAL frames, with no write gap before migration.
+    let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut dest = backup;
+    while dest.try_exists()? {
+        dest = path.with_file_name(format!("folio.before-v{next}.{}.db", crate::ids::new_id('b')));
     }
-    // Linking (unlike renaming) never replaces a copy the other process finished first.
-    let linked = std::fs::hard_link(&partial, &backup);
+    let partial = dest.with_extension(format!("{}.tmp", crate::ids::new_id('b')));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&partial)?;
+    let result = (|| -> Result<()> {
+        reader.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+        let check = Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if check.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0))? != "ok"
+            || check.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0))? != version {
+            return Err(FolioError::Other("Backup verification failed".into()));
+        }
+        std::fs::File::open(&partial)?.sync_all()?;
+        std::fs::hard_link(&partial, &dest)?;
+        Ok(())
+    })();
     std::fs::remove_file(&partial)?;
-    match linked {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
-        _ => Ok(()),
-    }
+    result
 }
 
 pub fn open_in_memory() -> Result<Connection> {
@@ -185,8 +196,16 @@ CREATE TABLE changes (
 CREATE INDEX changes_at ON changes (at);
 "#;
 
-fn migrate(conn: &Connection) -> Result<()> {
+fn checked_version(conn: &Connection) -> Result<i64> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(FolioError::Conflict(format!("Unsupported planner schema {version}")));
+    }
+    Ok(version)
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version = checked_version(conn)?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
@@ -194,9 +213,14 @@ fn migrate(conn: &Connection) -> Result<()> {
     // seed the database.
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<()> {
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version = checked_version(conn)?;
         if version >= SCHEMA_VERSION {
             return Ok(());
+        }
+        if version > 0 {
+            if let Some(path) = conn.path().filter(|p| !p.is_empty()) {
+                back_up_before_upgrade(conn, Path::new(path))?;
+            }
         }
         if version == 0 {
         conn.execute_batch(SCHEMA_V1)?;
@@ -224,6 +248,19 @@ fn migrate(conn: &Connection) -> Result<()> {
         }
         if version < 4 {
             conn.execute_batch("ALTER TABLE items ADD COLUMN arrived_at TEXT")?;
+        }
+        if version < 5 {
+            conn.execute_batch("
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK(json_valid(data) AND data ->> 'id' = id)
+                );
+                CREATE TABLE project_notes (
+                    id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK(json_valid(data) AND data ->> 'id' = id),
+                    project_id TEXT GENERATED ALWAYS AS (data ->> 'project_id') NOT NULL REFERENCES projects(id),
+                    task_id TEXT GENERATED ALWAYS AS (data ->> 'task_id') UNIQUE REFERENCES items(id)
+                );
+                CREATE INDEX notes_by_project ON project_notes(project_id);
+            ")?;
         }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(())

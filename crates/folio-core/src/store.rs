@@ -1,6 +1,7 @@
 //! The one API over the planner database. Every write validates its input, runs in a single
 //! IMMEDIATE transaction, and appends a row to the `changes` log in that same transaction.
 
+mod projects;
 use std::path::Path;
 
 use chrono::{Duration, NaiveDate};
@@ -192,6 +193,19 @@ fn current_shopping(item: Value) -> Value {
 }
 
 impl Store {
+    /// Query an existing current planner without creating or migrating it.
+    pub fn read_default(actor: Actor) -> Result<Store> {
+        let path = db::db_path();
+        if !path.try_exists()? { return Self::in_memory(actor); }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != db::SCHEMA_VERSION {
+            return Err(FolioError::Conflict(format!("Expected schema {}, found {version}. Review migration first.", db::SCHEMA_VERSION)));
+        }
+        Ok(Store { conn, actor })
+    }
+
     pub fn open_default(actor: Actor) -> Result<Store> {
         Ok(Store { conn: db::open_default()?, actor })
     }
@@ -1132,6 +1146,12 @@ impl Store {
         if let Some(u) = undone_by {
             return Err(FolioError::Conflict(format!("change #{change_id} was already undone by #{u}")));
         }
+        if matches!(action.as_str(), "project.save" | "note.save" | "note.promote") {
+            let parse = |s: Option<String>| s.map(|v| serde_json::from_str(&v)).transpose().map_err(|_|FolioError::Other("Invalid history".into()));
+            let result = Self::undo_project_change(&tx, actor, change_id, &action, parse(before)?, parse(after)?)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         if action == "shopping.save" {
             let id=item_id.ok_or_else(|| FolioError::Validation("Missing ID".into()))?;
             let current=Self::shopping_snapshot(&tx,&id)?;
@@ -1201,7 +1221,7 @@ impl Store {
             id: r.get(0)?,
             at: r.get(1)?,
             actor: r.get(2)?,
-            undoable: undone_by.is_none() && matches!(action.as_str(), "shopping.save" | "shopping.category" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert" | "appointment.check-in"),
+            undoable: undone_by.is_none() && matches!(action.as_str(), "project.save" | "note.save" | "note.promote" | "shopping.save" | "shopping.category" | "complete" | "reopen" | "task.create" | "task.update" | "task.delete" | "item.update" | "appointment.create" | "appointment.update" | "appointment.convert" | "appointment.check-in"),
             action,
             item_id: r.get(4)?,
             semester_id: r.get(5)?,

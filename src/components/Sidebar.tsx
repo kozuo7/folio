@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api";
 import { useApp, type View } from "../state";
-import { IconCalendar, IconChevronDown, IconCourses, IconImport, IconList, IconOverview, IconSettings, IconCheck, IconPlus, IconSearch } from "./Icons";
+import { IconFolder, IconCalendar, IconChevronDown, IconCourses, IconImport, IconList, IconOverview, IconSettings, IconCheck, IconPlus, IconSearch } from "./Icons";
 
 const NAV: { id: View; label: string; icon: (p: { size?: number }) => JSX.Element; key: string }[] = [
   { id: "overview", label: "Overview", icon: IconOverview, key: "1" },
@@ -9,6 +9,7 @@ const NAV: { id: View; label: string; icon: (p: { size?: number }) => JSX.Elemen
   { id: "calendar", label: "Calendar", icon: IconCalendar, key: "3" },
   { id: "courses", label: "Courses", icon: IconCourses, key: "4" },
   { id: "shopping", label: "Shopping", icon: IconList, key: "6" },
+  { id: "projects", label: "Projects", icon: IconFolder, key: "7" },
   { id: "settings", label: "Settings", icon: IconSettings, key: "5" },
 ];
 

@@ -243,6 +243,11 @@ export const api = {
   previewDelete: (id:string)=>invoke<DeletePreview>("preview_delete_semester",{id}),
   deleteSemester: (id:string,preview:DeletePreview)=>invoke<void>("delete_semester",{id,preview}),
   openShoppingLink:(id:string)=>invoke<void>("open_shopping_link",{id}),
+  projectState: () => invoke<ProjectState>("project_state"),
+  saveProjectRecord: (project:boolean, id:string|null, patch:object, expected?:string) =>
+    invoke<WriteResult<Project | ProjectNote>>("save_project_record", {project,id,patch,expected}),
+  promoteNote: (id:string, due:string, expected:string) =>
+    invoke<WriteResult<ProjectNote>>("promote_note", {id,due,expected}),
   shoppingState: ()=>invoke<ShoppingState>("shopping_state"),
   createShoppingCategory: (name:string,color:string)=>invoke<WriteResult<ShoppingCategory>>("create_shopping_category",{name,color}),
   updateShoppingCategory: (id:string,patch:{name?:string;color?:string})=>invoke<WriteResult<ShoppingCategory>>("update_shopping_category",{id,patch}),
@@ -278,3 +283,11 @@ export const api = {
 
 export const COURSE_COLORS = ["sage", "slate", "rust", "sand", "plum"] as const;
 export const ITEM_TYPES = ["assignment", "homework", "quiz", "exam", "discussion", "lab", "project", "reading", "paper"] as const;
+
+type ProjectRecord = { id:string; title:string; revision:string; created_at:string; updated_at:string };
+export type Project = ProjectRecord & { description:string; color:string; repo:string|null; archived:boolean };
+export type ProjectNote = ProjectRecord & {
+  project_id:string; body:string; tags:string[]; position:number; kind:string; classification:string;
+  status:string; priority:string|null; due:string|null; task_id:string|null;
+};
+export type ProjectState = {projects:Project[]; notes:ProjectNote[]};

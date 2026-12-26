@@ -10,6 +10,7 @@ import { OverviewView } from "./views/Overview";
 import { AssignmentsView } from "./views/Assignments";
 import { CalendarView } from "./views/Calendar";
 import { CoursesView } from "./views/Courses";
+import { ProjectsView } from "./views/Projects";
 import { ShoppingView } from "./views/Shopping";
 import { SettingsView } from "./views/Settings";
 import { ImportView } from "./views/Import";
@@ -193,7 +194,7 @@ export default function App() {
   // Global shortcuts.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if(settingsOpen)return;
+      if(settingsOpen || document.querySelector(".project-editor[open]"))return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -208,9 +209,9 @@ export default function App() {
       } else if (mod && e.key.toLowerCase() === "i") {
         e.preventDefault();
         navigate("import");
-      } else if (mod && !e.shiftKey && /^[1-6]$/.test(e.key)) {
+      } else if (mod && !e.shiftKey && /^[1-7]$/.test(e.key)) {
         e.preventDefault();
-        navigate((["overview", "assignments", "calendar", "courses", "settings", "shopping"] as View[])[Number(e.key) - 1]);
+        navigate((["overview", "assignments", "calendar", "courses", "settings", "shopping", "projects"] as View[])[Number(e.key) - 1]);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -266,6 +267,7 @@ export default function App() {
             {view === "calendar" && <CalendarView />}
             {view === "courses" && <CoursesView />}
 
+            {view === "projects" && <ProjectsView />}
             {view === "shopping" && <ShoppingView />}
             {view === "import" && <ImportView />}
           </div>

@@ -4,7 +4,7 @@
 
 Picks Bought items whose title contains TEXT. Only previews unless --apply is given. Refuses unless
 it finds exactly N, every one has a date, and none already has a different purchase date. Only
-`purchase_date` is written. It never upgrades a planner: one that isn't on schema 3 yet is refused.
+`purchase_date` is written. It never upgrades a planner: the planner must already match the CLI schema.
 """
 import argparse, json, os, pathlib, sqlite3, subprocess, sys
 
@@ -21,8 +21,11 @@ if not db.is_file():
     sys.exit(f"No planner at {db}.")
 # Checked read-only before the CLI runs, because the CLI itself upgrades on open.
 with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as c:
-    if c.execute("PRAGMA user_version").fetchone()[0] != 3:
-        sys.exit("This planner isn't on schema 3 yet. Nothing was changed.")
+    version = c.execute("PRAGMA user_version").fetchone()[0]
+    # 'where' never opens SQLite. The original v3 CLI omitted schema_version.
+    info = json.loads(subprocess.check_output([a.folio, "where", "--json"], env=dict(os.environ, FOLIO_DATA_DIR=str(db.parent))))
+    if version < 3 or version != info.get("schema_version", 3):
+        sys.exit("Planner and CLI schemas must already match. Nothing was changed.")
 
 
 def cli(*args):

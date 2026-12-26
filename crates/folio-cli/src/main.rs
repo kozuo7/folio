@@ -4,6 +4,7 @@
 //! assistant with shell access): every command has `--json`, IDs are stable, writes validate and
 //! are logged, and `--dry-run` shows exactly what a write would do without saving it.
 
+mod projects;
 use std::process::ExitCode;
 
 use chrono::Duration;
@@ -34,6 +35,10 @@ enum Cmd {
     Where,
     #[command(subcommand)]
     Shopping(ShoppingCmd),
+    #[command(subcommand, alias="projects")]
+    Project(projects::Project),
+    #[command(subcommand)]
+    Note(projects::Note),
     /// List terms (semesters).
     Semesters,
     /// Add, rename or switch terms.
@@ -373,10 +378,15 @@ fn run(cli: Cli) -> Result<()> {
         if json { print_json(&v) } else { println!("{}", db::db_path().display()) }
         return Ok(());
     }
-    let mut store = Store::open_default(Actor::Cli)?;
+    let mut store = if projects::read_only(&cli.cmd) {
+        Store::read_default(Actor::Cli)?
+    } else {
+        Store::open_default(Actor::Cli)?
+    };
     let tz = store.tz();
 
     match cli.cmd {
+        cmd @ (Cmd::Project(_) | Cmd::Note(_)) => projects::run(&mut store,json,cmd)?,
         Cmd::Shopping(cmd) => {
             let mut note = None;
             let mut result = match cmd {

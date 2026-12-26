@@ -11,9 +11,12 @@ with tempfile.TemporaryDirectory(prefix="folio-settings-shopping-") as d:
         before=c.execute("select id,source_uid,last_import_id from items order by id").fetchall()
     assert run(new,"shopping","list")==[]
     with sqlite3.connect(d+"/folio.db") as c:
-        assert c.execute("pragma user_version").fetchone()[0]==3
+        assert c.execute("pragma user_version").fetchone()[0]==5
         assert c.execute("select id,source_uid,last_import_id from items order by id").fetchall()==before
         assert not c.execute("pragma foreign_key_check").fetchall()
+    with sqlite3.connect(d+"/folio.before-v3.db") as original:
+        assert original.execute("pragma user_version").fetchone()==(1,)
+        assert original.execute("select id,source_uid,last_import_id from items order by id").fetchall()==before
     run(new,"shopping","add","Synthetic dry run","--dry-run")
     assert run(new,"shopping","list")==[]
     a=run(new,"shopping","add","Synthetic notebook")["result"]["item"]["id"]

@@ -48,6 +48,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
       go("courses", "Courses", "Ctrl 4"),
       go("settings", "Settings", "Ctrl 5"),
       go("shopping", "Shopping", "Ctrl 6"),
+      go("projects", "Projects", "Ctrl 7"),
       { id: "new-task", group: "Actions", label: "New personal task", hint: "Ctrl N", run: () => app.openTaskEditor(null) },
       { id: "import", group: "Actions", label: "Import a Canvas .ics…", hint: "Ctrl I", run: () => app.navigate("import") },
       { id: "search", group: "Actions", label: "Search assignments", hint: "Ctrl F", run: () => app.navigate("assignments", { focusSearch: true }) },

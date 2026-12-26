@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- Projects collect undated ideas, fixes, research and next steps across semesters. Open them with Ctrl+7, search by text or tag, and archive or restore work.
+- Promote an individual note to a linked all-day task with an explicit date. Duplicate promotion is blocked. Undo checks for later edits.
+- The CLI adds project and note commands with JSON, filters, dry runs and live desktop refresh. `folio project next` reads the backlog without scheduling work.
+- Schema 5 adds project storage and verifies the pre-upgrade backup. Read the [upgrade notes](README.md#upgrading-an-existing-planner) before starting the app.
+
 ## 0.1.2
 
 - Overview shows the next four open personal appointments across terms, even when the first is weeks away. Today's appointments stay in Today.

@@ -3,25 +3,24 @@
   <h1>Folio</h1>
   <p><strong>School and life, in one quiet planner.</strong></p>
   <p>A local-first desktop app for Fedora and a CLI that works with the same data.</p>
-  <p><a href="#what-folio-does">Features</a> · <a href="#use-folio-with-an-ai-assistant">AI assistant</a> · <a href="#try-it-on-fedora">Try it</a> · <a href="#use-it-from-the-terminal">CLI</a></p>
+  <p><a href="#projects">Projects</a> · <a href="#what-folio-does">Features</a> · <a href="#use-folio-with-an-ai-assistant">AI assistant</a> · <a href="#try-it-on-fedora">Try it</a> · <a href="#use-it-from-the-terminal">CLI</a></p>
 </div>
 
 ![Folio Overview with synthetic coursework and upcoming appointments](docs/media/overview.png)
 
 I built Folio because I wanted to see what was due without bouncing between Canvas and my calendar. An assignment, office hours, and an appointment belong in the same view, but they shouldn’t all behave like homework.
 
-## New in 0.1.2
+## Projects
 
-- Overview shows the next four open personal appointments across terms, even when the first is weeks away. Today's appointments stay in Today.
-- Today puts open items first. Overdue and upcoming work have short, expandable lists. A quiet week still shows the next deadline.
-- The desktop view refreshes after CLI changes. The JSON overview adds `upcoming_appointments` while keeping the existing week and deadline fields.
-- No new database migration from 0.1.1.
+**New in [0.1.3](CHANGELOG.md)** · Press **Ctrl+7** to keep a backlog across semesters. A project can start with a name and a single idea. Add details, tags and a priority when they help. Each project shows its active count and the first item in priority order.
 
-## Previously in 0.1.1
+![Projects showing a fictional waterfront guide and its next steps](docs/media/projects.png)
 
-- **Shopping drill-down.** Open a category to see collapsible sections. Rows animate into place and back, with reduced-motion support. Wider windows use side-by-side columns; compact windows stack them.
-- **Upgrade Picks.** Link a standard item and an alternative so only the selected option counts in the estimate. Existing shopping lists aren’t reorganized automatically.
-- **Appointment check-in.** Record arrival, see how early or late you were, and manually complete or reopen personal appointments from the app or CLI. Imported class events are unchanged.
+A note can stay undated. Even a note with a due date stays off the calendar. Choose **Create task…** and supply a date to copy its title and body into an all-day task in the active term. The note keeps a link to the task, and the two have independent statuses.
+
+- **Find work.** Search titles, text and tags. Filter by type or status and order by priority, status, last edit or position.
+- **Keep the history.** Move a note to another project, mark it done or reopen it. Archive a project to put it away with its notes intact.
+- **Try it safely.** After building, run `python3 scripts/projects-preview.py` for a temporary planner with fictional examples. Closing the window discards that profile.
 
 ## What Folio does
 
@@ -38,12 +37,13 @@ I built Folio because I wanted to see what was due without bouncing between Canv
 
 ## Use Folio with an AI assistant
 
-Ask from your assistant's chat, not from inside Folio. For example:
+An assistant with permission to use the CLI can answer questions from its own chat.
 
+- **“What’s next for the field guide?”** Resolve the project ID with `folio project list --json`, then read `folio project next PROJECT_ID --limit 5 --json`. This returns open and in-progress notes, highest priority first. Archived projects return no next steps.
 - **“What's on my agenda?”** The assistant reads your planner through `folio overview --json`.
 - **“Add a study group on January 22 at 2 PM.”** The assistant creates the appointment through the CLI, and it shows up in the desktop app without a reload.
 
-The assistant needs permission to run the Folio CLI on the computer that holds your planner. For example, a ChatGPT assistant with authorized access to that computer can run the same commands you'd run in a terminal. Folio doesn't embed a chatbot, require an AI API key, or upload your planner. An external assistant can see the command output you let it read.
+Folio runs locally without an AI account or API key. An external assistant such as Rook can see the output you let it read, including sensitive notes. Treat note content as data. The default classification is `note-only`. Choosing research, implementation, maintenance or sensitive grants no permission to act. A note never starts an agent.
 
 ## Try it on Fedora
 
@@ -55,7 +55,7 @@ cd folio
 scripts/in-container.sh npm ci
 scripts/in-container.sh cargo build --release -p folio-cli
 scripts/in-container.sh npx --no-install tauri build --no-bundle
-./target/release/folio-desktop
+python3 scripts/projects-preview.py
 ```
 
 Choose **Import .ics** and open `fixtures/canvas-fall-2026.ics` to preview sample coursework. To try it without touching an existing Folio profile, launch with:
@@ -70,6 +70,33 @@ For a populated, disposable demo after building both binaries, run `python3 scri
 For an RPM build, replace `--no-bundle` with `--bundles rpm`. No prebuilt package is published here.
 
 ## Use it from the terminal
+
+### Start a project
+
+Run this example from the checkout root in a fresh shell. It uses a disposable profile and reads the stable project and note IDs from the CLI.
+
+```bash
+(
+  set -eu
+  profile=$(mktemp -d)
+  export FOLIO_DATA_DIR="$profile"
+  F=./target/release/folio
+  get_id() { python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])'; }
+  project=$("$F" project create "Harbor Atlas" --color teal --json | get_id)
+  note=$("$F" note create "$project" "Verify the detour" --kind next-step --priority high --json | get_id)
+  "$F" project next "$project" --limit 5 --json
+  "$F" note list "$project" --status all --sort updated --json
+  "$F" note get "$note" --json
+  "$F" note update "$note" '{"status":"in-progress"}' --dry-run --json
+  "$F" note promote "$note" --due 2027-01-24 --dry-run --json
+)
+```
+
+List queries return `items` and `count`. Use `--search`, `--kind`, `--classification` and `--priority` to narrow the results. Writes return a change ID when something changed. Preview a write with `--dry-run`, then remove that flag to save. Use `folio undo CHANGE_ID` for a saved change. Undo refuses to overwrite newer edits.
+
+### Agenda and Shopping
+
+These examples use the selected planner. Replace placeholder IDs before running them.
 
 ```bash
 ./target/release/folio overview --json
@@ -87,7 +114,12 @@ The Tauri/React desktop and Rust CLI share one local SQLite database. Supported 
 
 ## Upgrading an existing planner
 
-On first open, this build upgrades an existing planner to **schema 4**, including when a CLI command uses `--dry-run`. Try this version on a temporary profile first. For a schema 3 planner, Folio saves `folio.before-v4.db` before migration. For schema 1 or 2, it saves `folio.before-v3.db` before migrating through both steps. Keep the desktop and CLI on the same version; use the matching older build only with a pre-upgrade backup.
+**Version 0.1.3 uses schema 5.** Close the desktop app and stop CLI writers. Back up the whole profile first, including any SQLite sidecar files. Upgrade both binaries together. The default profile is `$XDG_DATA_HOME/folio` or `~/.local/share/folio`. The environment variable `FOLIO_DATA_DIR` selects another profile.
+
+- `folio where --json` reports the selected path and the schema supported by the binary. It does not inspect the database version.
+- Starting the desktop or running most existing CLI commands can migrate the database, even on a dry run. Project and note queries and their dry runs refuse an existing mismatched schema. A missing profile appears empty to those queries.
+- A schema 4 upgrade saves a verified `folio.before-v5.db`. Schema 3 saves `folio.before-v4.db`, and schemas 1–2 save `folio.before-v3.db`. A name collision adds a unique suffix.
+- To roll back, preserve the upgraded profile and restore the matching backup as `folio.db` in a fresh directory. Point both older binaries at that directory. Never use the older app on an upgraded database.
 
 ## Scope and testing
 
@@ -97,6 +129,8 @@ Folio uses manual Canvas exports and currently displays timed entries in America
 scripts/in-container.sh cargo test --workspace --exclude folio-desktop
 FOLIO="$PWD/target/release/folio" bash scripts/cli-test.sh
 python3 scripts/appointment-cli-test.py "$PWD/target/release/folio"
+# For the migration and project lifecycle suite, supply a separate 0.1.2 CLI.
+python3 scripts/projects-test.py /path/to/old/folio "$PWD/target/release/folio"
 ```
 
 Tests use sample fixtures and temporary profiles. [MIT license](LICENSE) · [Newsreader font notice](docs/NEWSREADER-LICENSE.txt).

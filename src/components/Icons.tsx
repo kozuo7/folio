@@ -122,3 +122,7 @@ export const IconLink = (p: P) => (
   </Svg>
 );
 export const IconDot =({ color }: { color: string }) => <span className={`dot dot-${color}`} aria-hidden="true" />;
+
+export function IconFolder(p: P) {
+  return <Svg {...p}><path d="M1.5 4a1.5 1.5 0 0 1 1.5-1.5h3l1.6 1.7H13A1.5 1.5 0 0 1 14.5 6v6a1.5 1.5 0 0 1-1.5 1.5H3A1.5 1.5 0 0 1 1.5 12Z" /></Svg>;
+}

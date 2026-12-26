@@ -1,4 +1,4 @@
-"""Shopping v2 -> v3 upgrade and category CLI, on synthetic data in a throwaway directory.
+"""Shopping v2 -> v5 upgrade and category CLI, on synthetic data in a throwaway directory.
 
     python3 scripts/shopping-categories-test.py <current-build folio> <new folio>
 
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="folio-shopping-v3-") as d:
     outs = [r.communicate() + (r.returncode,) for r in racers]
     check("eight simultaneous first opens all succeed and agree", all(o[2] == 0 for o in outs) and len({o[0] for o in outs}) == 1, outs)
     after = {i["id"]: i for i in p.run(new, "list")}
-    check("schema is v3, foreign keys clean", p.sql("PRAGMA user_version") == [(3,)] and not p.sql("PRAGMA foreign_key_check"))
+    check("schema is v5, foreign keys clean", p.sql("PRAGMA user_version") == [(5,)] and not p.sql("PRAGMA foreign_key_check"))
     check("every item id survives", set(after) == set(before))
     kept = all(after[k][f] == v for k, b in before.items() for f, v in b.items() if f != "status")
     check("titles, notes, links, estimates, amounts paid and dates are identical", kept)

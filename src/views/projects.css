@@ -1,0 +1,73 @@
+.projects .project-list {
+  width: 100%;
+  max-width: 1080px;
+  margin-inline: auto;
+  padding-top: clamp(20px, 3vh, 42px);
+  overflow-wrap: anywhere;
+}
+.projects .page-title {outline:none}
+.projects .page-title svg {color:var(--cat); margin-right:10px; vertical-align:-2px}
+.projects .repo {font-family:var(--mono); user-select:text}
+.project-tools {display:flex; flex-wrap:wrap; gap:8px; margin:18px 0}
+.project-tools input {flex:1 1 180px}
+.project-tools :is(input,select), .project-editor :is(input:not([type=checkbox]),textarea,select) {
+  min-width:0; max-width:100%; background:var(--field); color:var(--text);
+  font: 13px/1.45 var(--sans); border:1px solid var(--rule); border-radius:8px; padding:6px 9px;
+}
+.project-tools select {width:auto}
+.project-folders {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:12px}
+.project-folder {
+  display:grid; grid-template-columns:24px 1fr auto; text-align:left;
+  align-items:center; gap:5px 10px; padding:17px; min-width:0; border-radius:13px;
+  background:var(--group); box-shadow:var(--shadow-sm);
+}
+.project-folder svg,.note-detail b {color:var(--cat)}
+.project-folder span {grid-column:2/-1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
+.projects :is(small,.project-folder span) {font-size:12px; color:var(--text-2); line-height:1.5}
+.projects :is(.project-folder,.note-detail) {transition:background var(--t-med) var(--ease); overflow-wrap:anywhere}
+.projects :is(.project-folder,.note-detail):hover {background:var(--raised-2)}
+.projects strong {font-size:15px; font-weight:600; line-height:1.35}
+.project-empty {grid-column:1/-1; color:var(--text-2); text-align:center; padding:48px 12px}
+.project-notes {background:var(--group); border-radius:13px; overflow:hidden; box-shadow:var(--shadow-sm)}
+.project-note {display:flex; align-items:stretch}
+.project-note+.project-note {border-top:1px solid var(--rule)}
+.note-detail {min-width:0; flex:1; display:grid; gap:5px; text-align:left; padding:15px 18px}
+.note-excerpt {
+  white-space:pre-wrap; font-size:13px; line-height:1.55; color:var(--text-2);
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden;
+}
+.note-detail [data-priority=high] {color:var(--accent); font-weight:600}
+.note-actions {display:flex; flex-direction:column; gap:6px; padding:16px; justify-content:center; min-width:128px}
+.project-editor {
+  width:min(560px,94vw); max-height:92vh; margin:auto; padding:0; overflow:auto; border:0; border-radius:16px;
+  box-shadow:var(--shadow); background:var(--raised); color:var(--text); overflow-wrap:anywhere;
+}
+.project-editor::backdrop {background:var(--scrim)}
+.project-editor h2 {margin:0; padding:18px 20px 12px; font-size:18px}
+.project-editor fieldset {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 14px;
+  padding:0 20px 10px; min-width:0; margin:0; border:none;
+}
+.project-editor .wide {grid-column:1/-1}
+.project-editor label {display:grid; min-width:0; gap:4px; font-size:12px; color:var(--text-2)}
+.project-editor label :is(input:not([type=checkbox]),select,textarea) {width:100%}
+.project-editor textarea {resize:vertical; min-height:60px}
+.project-editor .archive-check {display:flex; align-items:center; gap:8px; padding-top:15px}
+.project-editor p {margin:0; color:var(--text-2); font-size:12px; line-height:1.5}
+.project-editor [role=alert] {color:var(--danger); padding:4px 20px}
+.project-editor footer {
+  position:sticky; bottom:0; background:var(--raised); border-top:1px solid var(--rule);
+  padding:12px 20px; display:flex; gap:8px; justify-content:end;
+}
+@media (max-height:740px) {
+  .project-editor fieldset {gap:7px 12px}
+  .project-editor textarea {height:76px}
+}
+@media (prefers-reduced-motion:no-preference) {
+  .project-editor[open],.project-notes {animation:projects-in 180ms var(--ease)}
+  @keyframes projects-in {from {opacity:0; transform:translateY(4px)}}
+}
+@media (prefers-reduced-motion:reduce) {
+  .projects :is(.project-folder,.note-detail) {transition:none}
+}
+.project-editor .record-meta {padding:0 20px 10px; user-select:text}

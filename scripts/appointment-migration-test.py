@@ -21,10 +21,10 @@ with tempfile.TemporaryDirectory(prefix="folio-restore-") as root:
     assert migrated.pop("appointment") == {"state":"scheduled", "arrived_at":None, "offset_seconds":None}
     assert migrated == a
     run(new, copy, "appointment", "check-in", a["id"])
-    verify(copy, 4)
+    verify(copy, 5)
     restored.mkdir()
     shutil.copyfile(copy / "folio.before-v4.db", restored / "folio.db")
     verify(restored, 3)
     assert run(old, restored, "show", a["id"])["item"] == a
     assert run(old, restored, "shopping", "list") == shopping
-    print("PASS v3 copy → v4 → restored v3 with original appointment and Shopping")
+    print("PASS v3 copy → v5 → restored v3 with original appointment and Shopping")

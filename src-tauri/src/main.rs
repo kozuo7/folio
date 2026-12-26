@@ -174,6 +174,16 @@ fn preview_delete_semester(state: State<AppState>,id:String)->R<Value>{with(&sta
 #[tauri::command]
 fn delete_semester(state: State<AppState>,id:String,preview:Value)->R<()>{with(&state,|s|s.delete_semester(&id,preview))}
 #[tauri::command]
+fn project_state(state: State<AppState>) -> R<Value> { with(&state, |s| s.project_state()) }
+#[tauri::command]
+fn save_project_record(state: State<AppState>, project:bool, id:Option<String>, patch:Value, expected:Option<String>) -> R<WriteResult<Value>> {
+    with(&state, |s| s.save_project_record(project,id.as_deref(),patch,expected))
+}
+#[tauri::command]
+fn promote_note(state: State<AppState>, id:String, due:String, expected:String) -> R<WriteResult<Value>> {
+    with(&state, |s| s.promote_note(&id,&due,Some(expected)))
+}
+#[tauri::command]
 fn shopping_state(state: State<AppState>) -> R<Value> { with(&state, |s| s.shopping_state()) }
 #[tauri::command]
 fn open_shopping_link(state:State<AppState>,id:String)->R<()> {
@@ -228,7 +238,9 @@ fn main() {
             if let Some(win) = app.get_webview_window("main") {
                 // Test hook: FOLIO_WINDOW_SIZE=1024x700 for screenshot runs.
                 if let Ok(sz) = std::env::var("FOLIO_WINDOW_SIZE") {
-                    if let Some((w, h)) = sz.split_once('x') {
+                    if sz == "fullscreen" {
+                        let _ = win.set_fullscreen(true);
+                    } else if let Some((w, h)) = sz.split_once('x') {
                         if let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) {
                             let _ = win.set_min_size(Some(tauri::LogicalSize::new(w.min(960.0), h.min(640.0))));
                             let _ = win.set_size(tauri::LogicalSize::new(w, h));
@@ -240,7 +252,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            app_state, open_shopping_link, archive_semester, preview_delete_semester, delete_semester, shopping_state, create_shopping_category, update_shopping_category, save_shopping,
+            app_state, project_state, save_project_record, promote_note, open_shopping_link, archive_semester, preview_delete_semester, delete_semester, shopping_state, create_shopping_category, update_shopping_category, save_shopping,
             set_setting,
             create_semester,
             update_semester,
